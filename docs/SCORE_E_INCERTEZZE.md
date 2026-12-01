@@ -37,7 +37,11 @@ Una misura mancante mantiene il proprio peso con contributo neutro, anziché aum
 
 ### Ambiente: microscore e pertinenza
 
-Il gruppo ecologico risolto determina quali confronti sono applicabili. Le percentuali interne sono:
+Il gruppo ecologico risolto determina quali confronti sono applicabili.
+
+Per il significato dei campi letti e il collegamento con il profilo della specie, consulta [Layer ambientali e ITALIC](LAYER_E_ITALIC.md).
+
+Le percentuali interne sono:
 
 | Gruppo | Substrato | Litologia | pH | Habitat | Alberi/bosco |
 | --- | --- | --- | --- | --- | --- |
