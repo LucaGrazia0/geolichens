@@ -1,5 +1,8 @@
 # GeoLichen
 
+Per iniziare: [guida rapida illustrata in italiano](docs/GUIDA_RAPIDA.md),
+con istruzioni e schermate aggiornate alla versione 15.6.37.
+
 **15.6.34:** scansione offline Bandit/detect-secrets prima della distribuzione,
 controllo degli URL e redirect dello strumento opzionale per l’indice ITALIC,
 e documentazione allineata alle verifiche effettive. Vedi il
