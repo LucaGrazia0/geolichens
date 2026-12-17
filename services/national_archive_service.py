@@ -17,8 +17,9 @@ from .bounded_download_service import download_file
 
 
 class NationalArchiveService:
+    # This is the public ISPRA layer path, without a credential.
     QUERY = ('https://sinacloud.isprambiente.it/arcgisgeo/rest/services/geo/'
-             'SGI_ISPRA_Litologica100k/MapServer/1/query')
+             'SGI_ISPRA_Litologica100k/MapServer/1/query')  # pragma: allowlist secret
     ATTRIBUTION = 'ISPRA, Carta litologica d’Italia 1:100.000 — CC BY 4.0.'
     CATALOGUE = 'https://geodati.gov.it/resource/id/ispra_rm:Meta_Geo_SV000004_SVD'
     TABLE = 'litologia_ispra_100k'

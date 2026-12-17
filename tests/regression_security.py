@@ -52,15 +52,14 @@ class SecurityBoundaries(unittest.TestCase):
 
     def test_saved_finding_omits_bandit_password_text_and_source_snippet(self):
         value = 'REDACTION' + 'FIXTURE'
-        staging = Path('/temporary/source')
-        issue = {'filename': str(staging / 'example.py'), 'line_number': 1,
+        issue = {'filename': './example.py', 'line_number': 1,
                  'test_id': 'B105', 'issue_severity': 'MEDIUM', 'issue_confidence': 'MEDIUM',
                  'test_name': 'hardcoded_password_string',
                  'issue_text': f'Possible hardcoded password: {value}', 'code': value}
-        finding = report_finding(issue, staging)
+        finding = report_finding(issue)
         self.assertNotIn(value, json.dumps(finding))
         self.assertNotIn('code', finding)
-        self.assertEqual(finding['path'], 'example.py')
+        self.assertEqual(finding['path'], './example.py')
         self.assertEqual(finding['test'], 'B105')
 
     def test_medium_high_secrets_and_scanner_errors_fail_the_gate(self):

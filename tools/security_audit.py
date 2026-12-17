@@ -26,10 +26,10 @@ def blocked(bandit_report, secrets_report):
             or any(secrets_report['results'].values()))
 
 
-def report_finding(issue, staging):
+def report_finding(issue):
     """Bandit issue_text can contain a detected password: never export it."""
     return {
-        'path': Path(issue['filename']).relative_to(staging).as_posix(),
+        'path': issue['filename'],
         'line': issue['line_number'], 'test': issue['test_id'],
         'severity': issue['issue_severity'], 'confidence': issue['issue_confidence'],
         'description': issue['test_name'],
@@ -57,22 +57,22 @@ def audit(report_path):
             hashes[name] = hashlib.sha256(target.read_bytes()).hexdigest()
         bandit_path = temporary / 'bandit.json'
         process = subprocess.run(
-            [sys.executable, '-B', '-m', 'bandit', '-r', str(staging),
+            [sys.executable, '-B', '-m', 'bandit', '-r', '.',
              '-f', 'json', '-o', str(bandit_path)],
-            capture_output=True, text=True, timeout=180, check=False)
+            cwd=staging, capture_output=True, text=True, timeout=180, check=False)
         if process.returncode not in (0, 1) or not bandit_path.is_file():
             raise RuntimeError('Bandit failed to complete; no successful audit')
         bandit = json.loads(bandit_path.read_text(encoding='utf-8'))
         process = subprocess.run(
             [sys.executable, '-B', '-m', 'detect_secrets', 'scan', '--all-files',
-             '--no-verify', str(staging)],
-            capture_output=True, text=True, timeout=180, check=True)
+             '--no-verify', '.'],
+            cwd=staging, capture_output=True, text=True, timeout=180, check=True)
         secrets = json.loads(process.stdout)
         # No source snippets, raw credential values or temporary paths in the
         # saved report/log. Inspect flagged lines locally before sharing.
-        findings = [report_finding(issue, staging) for issue in bandit['results']]
+        findings = [report_finding(issue) for issue in bandit['results']]
         secret_findings = [
-            {'path': Path(path).relative_to(staging).as_posix(),
+            {'path': path,
              'line': item['line_number'], 'type': item['type']}
             for path, items in secrets['results'].items() for item in items
         ]
