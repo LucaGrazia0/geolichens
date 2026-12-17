@@ -781,6 +781,13 @@ class ConfirmPointDialog(QDialog):
             html.extend([
                 f"<h3>2. Dettaglio ambientale ({esc(report.get('environment_group'))})</h3>",
             ])
+            substrate = report.get("substrate_resolution") or {}
+            if substrate.get("locked") and substrate.get("observed_value"):
+                html.append(f"<p><b>Substrato del cartellino:</b> {esc(substrate['observed_value'])} "
+                            f"· {esc(substrate.get('pipeline'))}.</p>")
+            elif substrate.get("italic_role") == "fallback":
+                html.append(f"<p><b>Substrato inferito da ITALIC:</b> {esc(substrate.get('group_label'))} "
+                            f"· {esc(substrate.get('pipeline'))}.</p>")
             if coverage is not None and quality_coverage is not None:
                 html.append(
                     f"<p>Copertura delle evidenze: <b>{float(coverage):.1f}%</b>; "

@@ -4,7 +4,7 @@ from qgis.PyQt.QtCore import QSize, Qt, QSettings
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt import sip
 from ..services.search_area_service import SearchAreaService
-from ..models.geocoding_config import DEFAULT_PHOTON_ENDPOINT
+from ..services.overpass_provider import DRESEL_REGIONS
 from .collapsible_section import CollapsibleSection
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
@@ -28,14 +28,17 @@ from qgis.PyQt.QtWidgets import (
 
 
 class MainDock(QDockWidget):
+    ENVIRONMENT_PREFIXES = ('Geology', 'Soil', 'Trees')
+
     def capture_session_state(self):
-        """Retain controls in process memory only, including the configured Photon endpoint."""
+        """Retain controls in process memory across plugin reloads."""
         state = {}
         for name, widget in vars(self).items():
             if isinstance(widget, QLineEdit) and name != 'txtSuitabilityGridStep':
                 state[name] = ('text', widget.text())
             elif isinstance(widget, QComboBox):
-                if name in ('cmbRecordLayer', 'cmbMunicipalityBoundaryLayer'):
+                if name in ('cmbRecordLayer', 'cmbMunicipalityBoundaryLayer', 'cmbSearchBoundaryLayer', 'cmbOnlineAreaLayer', 'cmbFitoclimateLayer') or name in (
+                        'cmb' + prefix + 'Layer' for prefix in self.ENVIRONMENT_PREFIXES):
                     state[name] = ('source', widget.currentData())
                 else:
                     state[name] = ('combo', widget.currentText())
@@ -48,6 +51,13 @@ class MainDock(QDockWidget):
 
     def restore_session_state(self, state):
         for name, (kind, value) in state.items():
+            if name in ('cmbDemMode', 'cmbOsmRegion', 'cmbFitoclimateMode'):
+                continue  # Project DEM settings take precedence over a previous dock.
+            # The controller restores these by project/layer identity, giving
+            # saved project mappings precedence over an old dock's text state.
+            if name in ('cmb' + prefix + suffix for prefix in self.ENVIRONMENT_PREFIXES
+                        for suffix in ('Layer', 'Field')):
+                continue
             widget = getattr(self, name, None)
             if widget is None:
                 continue
@@ -91,10 +101,6 @@ class MainDock(QDockWidget):
         gb_config.content_layout.addLayout(config_form)
         config_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
 
-        self.txtGeocoderUrl = QLineEdit(str(QSettings().value(
-            'geolichen/photon_endpoint', DEFAULT_PHOTON_ENDPOINT)))
-        self.txtGeocoderUrl.setPlaceholderText(DEFAULT_PHOTON_ENDPOINT)
-        self.txtGeocoderUrl.setToolTip('URL dell’API Photon basata su OpenStreetMap. Nessuna chiave MapTiler richiesta.')
         self.lblGeocoderSource = QLabel('Località: Photon / OpenStreetMap · © OpenStreetMap contributors')
         self.lblGeocoderSource.setWordWrap(True)
         self.lblGeocoderSource.setToolTip('Servizio pubblico dimostrativo per uso moderato; per uso intensivo configura una tua istanza Photon.')
@@ -102,6 +108,8 @@ class MainDock(QDockWidget):
         self.cmbSearchArea = QComboBox()
         self.cmbSearchArea.addItems(SearchAreaService.names())
         self.cmbSearchArea.setCurrentText(SearchAreaService.DEFAULT_AREA)
+        self.cmbSearchBoundaryLayer = QComboBox()
+        self.cmbSearchBoundaryLayer.setToolTip('Limita i risultati alle geometrie selezionate, o a tutto il layer se non hai selezionato poligoni.')
 
         self.chkLimitSearchArea = QCheckBox('Limita la ricerca all’area selezionata')
         self.chkLimitSearchArea.setToolTip('Limita le località cercate all’area geografica scelta.')
@@ -122,11 +130,15 @@ class MainDock(QDockWidget):
         self.btnConfigureFields.setToolTip('Associa le colonne della tabella a località, specie e altri dati del record.')
 
         config_form.addRow(self.lblGeocoderSource)
-        config_form.addRow('Servizio Photon', self.txtGeocoderUrl)
-        config_form.addRow('Area di ricerca', self.cmbSearchArea)
+        config_form.addRow('Area di ricerca delle località', self.cmbSearchArea)
         config_form.addRow(self.chkLimitSearchArea)
         config_form.addRow(self.chkAutoExpandSearchArea)
         config_form.addRow('BBox personalizzata', self.txtBbox)
+        self.btnDrawSearchBox = QPushButton('Disegna box sulla mappa…')
+        config_form.addRow(self.btnDrawSearchBox)
+        config_form.addRow('Layer poligonale', self.cmbSearchBoundaryLayer)
+        self._search_area_form = config_form
+        self.update_search_area_bbox()
         self.cmbMunicipalityBoundaryLayer = QComboBox()
         self.cmbMunicipalityBoundaryLayer.addItem('Nessun layer dei confini comunali', '')
         self.cmbMunicipalityBoundaryField = QComboBox()
@@ -142,6 +154,9 @@ class MainDock(QDockWidget):
         config_form.addRow(self.chkUseLocalityArchive)
         config_form.addRow(self.btnLocalityArchive)
         config_form.addRow(self.btnConfigureFields)
+        self.btnPrepareSpecimens = QPushButton('Prepara tabella campioni…')
+        self.btnPrepareSpecimens.setToolTip('Importa una trascrizione e crea una copia di lavoro GeoPackage.')
+        config_form.addRow(self.btnPrepareSpecimens)
         outer_layout.addWidget(gb_config)
 
         # ------------------------------------------------------------
@@ -239,6 +254,12 @@ class MainDock(QDockWidget):
         self.cmbSuitabilityView.setCurrentText('Punti candidati')
         model_form.addRow('Visualizzazione', self.cmbSuitabilityView)
         geo_layout.addLayout(model_form)
+        self.lblOsmCoverage = QLabel('')
+        self.lblOsmCoverage.setWordWrap(True)
+        geo_layout.addWidget(self.lblOsmCoverage)
+        self.btnRetryBufferTrails = QPushButton('Riprova sentieri per il buffer')
+        self.btnRetryBufferTrails.hide()
+        geo_layout.addWidget(self.btnRetryBufferTrails)
         self.lblOsmTrailsInfo = QLabel('')
         self.lblOsmTrailsInfo.setWordWrap(True)
         self.lblOsmTrailsInfo.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -254,7 +275,7 @@ class MainDock(QDockWidget):
         self.btnHabitatSuitability = QPushButton('Analisi ecologica\nstep by step')
         self.btnHabitatSuitability.setAccessibleName('Analisi ecologica step by step')
         self.btnHabitatSuitability.setToolTip(
-            'Calcola la griglia e scegli un candidato sulla mappa prima di confermare i dati.')
+            'Cerca la località se manca il buffer del record. Poi calcola la griglia e scegli un candidato sulla mappa.')
         self.btnAutomaticPoint = QPushButton('Analisi ecologica\nautomatica')
         self.btnAutomaticPoint.setAccessibleName('Analisi ecologica automatica')
         self.btnAutomaticPoint.setToolTip(
@@ -266,6 +287,11 @@ class MainDock(QDockWidget):
             button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self.ecologicalActionsLayout.addWidget(button, 1)
         ecological_layout.addLayout(self.ecologicalActionsLayout)
+
+        self.btnRunSpecimenBatch = QPushButton('Punto più probabile · Analisi in sequenza…')
+        self.btnRunSpecimenBatch.setToolTip('Calcola e salva il punto di rank 1, una riga alla volta.')
+        self.btnRunSpecimenBatch.setMinimumHeight(32)
+        ecological_layout.addWidget(self.btnRunSpecimenBatch)
 
         self.lblCandidatePreview = QLabel('')
         self.lblCandidatePreview.setWordWrap(True)
@@ -301,18 +327,40 @@ class MainDock(QDockWidget):
         self.cmbSoilField = QComboBox()
         self.cmbTreesLayer = QComboBox()
         self.cmbTreesField = QComboBox()
-        self.cmbTrailLayer = QComboBox()
-        self.chkUseOsmTrails = QCheckBox('Usa dati sentieristici OpenStreetMap')
-        self.chkUseOsmTrails.setToolTip('Scarica i sentieri e le vie di accesso OSM, ritaglia i tratti nel buffer corrente e li usa per calcolare le distanze. Non certifica la percorribilità.')
+        self.cmbDeadwoodLayer = QComboBox()
+        self.cmbDeadwoodLayer.setToolTip('Layer poligonale di rilievi positivi di legno morto. '
+                                        'Usa soltanto poligoni che documentano una presenza.')
+        self.chkUseOsmTrails = QCheckBox('Usa i sentieri OSM nell’analisi')
+        self.chkUseOsmTrails.setToolTip('Usa i dati OpenStreetMap per calcolare le distanze dai percorsi.')
         self.chkUseOsmTrails.setChecked(True)
+        self.cmbOsmTrailMode = QComboBox()
+        self.cmbOsmTrailMode.addItem('Scarica per un’area di interesse', 'area')
+        self.cmbOsmTrailMode.addItem('Scarica con il buffer', 'buffer')
+        self.cmbOsmTrailMode.setToolTip('Scegli quando preparare i sentieri. Fitoclima e litologia usano le loro sorgenti.')
+        self.cmbOsmRegion = QComboBox()
+        for label, endpoint in DRESEL_REGIONS:
+            self.cmbOsmRegion.addItem('Dresel — ' + label, endpoint)
+        self.cmbOsmRegion.setToolTip('Seleziona l’estratto che copre tutta l’area di ricerca. '
+            'I confini seguono Geofabrik; un servizio fuori copertura può restituire un risultato vuoto.')
+        self.lblOsmAttribution = QLabel('© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> '
+            '· <a href="https://opendatacommons.org/licenses/odbl/1-0/">ODbL 1.0</a><br>'
+            'Servizio: <a href="https://ovp.dresel.systems/faq.html">Dresel Overpass — condizioni d’uso</a>')
+        self.lblOsmAttribution.setWordWrap(True)
+        self.lblOsmAttribution.setOpenExternalLinks(True)
+        self.lblOsmDownloadNotice = QLabel('Prima dell’analisi definisci l’area di interesse e scarica i sentieri. '
+            'Il primo download può richiedere tempo; le analisi successive usano il layer temporaneo senza altre richieste.')
+        self.lblOsmDownloadNotice.setWordWrap(True)
+        self.lblOsmDownloadNotice.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lblOsmDownloadNotice.setAccessibleName('Avviso tempi download sentieri OSM')
+        self.lblOsmDownloadNotice.setStyleSheet(
+            'QLabel { background-color: rgba(255, 193, 7, 40); border: 1px solid #b58700; '
+            'border-radius: 4px; padding: 6px; }'
+        )
+        self.lblOsmDownloadNotice.setVisible(self.chkUseOsmTrails.isChecked())
+        self.chkUseOsmTrails.toggled.connect(self.lblOsmDownloadNotice.setVisible)
         self.chkShowOsmTrails = QCheckBox('Mostra layer OSM scaricato')
         self.chkShowOsmTrails.setToolTip('Mostra sulla mappa i dati OpenStreetMap scaricati per l’area di ricerca.')
         self.chkShowOsmTrails.setChecked(True)
-        self.lstAccessibilityLayers = QListWidget()
-        self.lstAccessibilityLayers.setMinimumHeight(90)
-        self.lstAccessibilityLayers.setMaximumHeight(160)
-        self.cmbVegetationBeltLayer = QComboBox()
-        self.cmbVegetationBeltField = QComboBox()
         self.cmbDemLayer = QComboBox()
         self.cmbDemLayer.setVisible(False)
         self.lstDemLayers = QListWidget()
@@ -335,27 +383,140 @@ class MainDock(QDockWidget):
             layers_layout.addWidget(box)
             return box
 
+        self.btnDefineOnlineArea = QPushButton('Definisci area di interesse…')
+        self.btnDefineOnlineArea.setToolTip('Disegna un’area comune per i sentieri e le carte MASE.')
+        self.btnDownloadOnlineArea = QPushButton('Scarica i layer nell’area')
+        self.cmbOnlineAreaLayer = QComboBox()
+        self.btnUseOnlineAreaLayer = QPushButton('Usa poligono del layer…')
+        self.btnUseOnlineAreaLayer.setToolTip('Usa i poligoni selezionati, o tutto il layer se non hai selezionato poligoni.')
+        self.btnPrintDownloadError = QPushButton('Stampa errore…')
+        self.btnPrintDownloadError.setEnabled(False)
+        self.btnDownloadOnlineArea.setToolTip('Scarica una sola volta i dati selezionati e li collega ai rispettivi campi.')
+        self.btnOpenEnvironmentalArchive = QPushButton('Usa archivio ambientale locale…')
+        self.btnOpenEnvironmentalArchive.setToolTip('Apre il GeoPackage e collega fitoclima, geologia e suoli al progetto.')
+        self.btnOpenNationalArchive = QPushButton('Prepara carte nazionali offline…')
+        self.btnOpenNationalArchive.setToolTip('Al primo uso scarica la litologia ISPRA e la unisce alla copia ufficiale del fitoclima MASE/CNR. '
+                                               'Le due carte vengono associate al progetto e riutilizzate dal disco.')
+        self.chkAreaTrails = QCheckBox('Sentieri OSM')
+        self.chkAreaTrails.setToolTip('Scarica i sentieri tramite Dresel nella regione selezionata.')
+        self.chkAreaFitoclimate = QCheckBox('Carta fitoclimatica')
+        self.chkAreaFitoclimate.setToolTip('Scarica la carta fitoclimatica per mostrare macroclima e termotipo dei candidati.')
+        self.chkAreaGeology = QCheckBox('Carta geolitologica')
+        self.chkAreaGeology.setToolTip('Scarica i poligoni MASE per l’area di interesse e collega il campo descrizione all’analisi ecologica.')
+        self.onlineAreaDownloads = {'trails': self.chkAreaTrails, 'fitoclimate': self.chkAreaFitoclimate,
+                                    'geology': self.chkAreaGeology}
+        self.lblOnlineAreaInfo = QLabel('Disegna l’area di lavoro sulla mappa.')
+        self.lblOnlineAreaInfo.setWordWrap(True)
+        self.onlineAreaBox = layer_box('Area di interesse e dati online', [
+            ('', self.btnDefineOnlineArea), ('Layer poligonale', self.cmbOnlineAreaLayer),
+            ('', self.btnUseOnlineAreaLayer), ('', self.lblOnlineAreaInfo),
+            ('', QLabel('Layer da scaricare')),
+        ])
+        area_form = self.onlineAreaBox.layout()
+        self.onlineLayerStatus = {}
+        for role, check in self.onlineAreaDownloads.items():
+            check.setChecked(True)
+            status = QLabel('—')
+            status.setWordWrap(True)
+            self.onlineLayerStatus[role] = status
+            area_form.addRow(check, status)
+        area_form.addRow(self.btnDownloadOnlineArea)
+        area_form.addRow(self.btnPrintDownloadError)
+        area_form.addRow(self.btnOpenNationalArchive)
+        area_form.addRow(self.btnOpenEnvironmentalArchive)
+        self.chkMaseOffline = QCheckBox('Usa fitoclima e litologia offline')
+        self.chkMaseOffline.setToolTip('Usa i file locali e i ritagli conservati su disco. Questa opzione riguarda fitoclima e geolitologia.')
+        area_form.addRow(self.chkMaseOffline)
+        area_form.addRow(QLabel('Sorgenti per l’analisi'))
+
+        self.localInputsSection = CollapsibleSection('Impostazioni avanzate layer', full_width=True)
+        layers_layout.addWidget(self.localInputsSection)
+        layers_layout = self.localInputsSection.content_layout
+
+        self.environmentFieldInfo = {}
+        for role in ('geology', 'soil', 'trees'):
+            label = QLabel('')
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setVisible(False)
+            self.environmentFieldInfo[role] = label
+
         self.geologyBox = layer_box('Geologia / Litologia', [
             ('Layer', self.cmbGeologyLayer), ('Campo litologico', self.cmbGeologyField),
+            ('', self.environmentFieldInfo['geology']),
             ('', self.btnCreateGroupLito), ('Esito', self.lblGroupLitoInfo),
         ], 'Riconoscimento automatico delle descrizioni italiane e inglesi durante l’analisi. '
            'La creazione di GRUPPO_LITO è facoltativa.')
         self.soilBox = layer_box('Suolo / Acidità', [
             ('Layer', self.cmbSoilLayer), ('Campo pH / suolo', self.cmbSoilField),
+            ('', self.environmentFieldInfo['soil']),
         ], 'Lettura automatica del pH numerico o delle classi acido, neutro e basico.')
         self.treesBox = layer_box('Alberi / Boschi', [
             ('Layer', self.cmbTreesLayer), ('Campo alberi', self.cmbTreesField),
+            ('', self.environmentFieldInfo['trees']),
+            ('Rilievi di legno morto', self.cmbDeadwoodLayer),
         ])
-        self.accessibilityBox = layer_box('Accessibilità', [
-            ('Layer', self.lstAccessibilityLayers), ('', self.chkUseOsmTrails),
-            ('', self.chkShowOsmTrails),
-        ])
-        self.vegetationBox = layer_box('Fasce vegetazionali', [
-            ('Layer', self.cmbVegetationBeltLayer), ('Campo fascia', self.cmbVegetationBeltField),
+        self.cmbFitoclimateMode = QComboBox()
+        self.cmbFitoclimateLayer = QComboBox()
+        self.cmbFitoclimateLayer.setToolTip('Seleziona una carta locale con macroclima e termotipo. Ha precedenza sulla carta scaricata.')
+        self.cmbFitoclimateMode.addItem('Layer locali già caricati', 'off')
+        self.cmbFitoclimateMode.addItem('Carta dell’area (macroclima e termotipo)', 'automatic')
+        self.cmbFitoclimateMode.addItem('Carta locale già conservata', 'manual')
+        self.cmbFitoclimateMode.addItem('Archivio ambientale locale', 'archive')
+        self.cmbFitoclimateMode.setToolTip('Legge il macroclima e il termotipo dei candidati nei poligoni della carta.')
+        self.btnDownloadFitoclimateArea = QPushButton('Apri carta fitoclimatica offline…')
+        self.btnDownloadFitoclimateArea.setToolTip('Apri un GeoPackage o un GeoJSON già conservato per usare la carta offline.')
+        self.btnOpenGeolithology = QPushButton('Apri carta geolitologica offline…')
+        self.btnOpenGeolithology.setToolTip('Apri un GeoPackage o GeoJSON poligonale con il campo descrizione.')
+        self.lblFitoclimateInfo = QLabel('Carta MASE/CNR, 1:250.000, CC BY 4.0. HTTP pubblico: invia solo l’area. '
+                                        'Prepara i dati nell’area di interesse. '
+                                        'Il termotipo fornisce un confronto indicativo con le fasce ITALIC.')
+        self.lblFitoclimateInfo.setWordWrap(True)
+        climate_policy = self.lblFitoclimateInfo.sizePolicy()
+        climate_policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+        climate_policy.setHeightForWidth(True)
+        self.lblFitoclimateInfo.setSizePolicy(climate_policy)
+        self.fitoclimateBox = layer_box('Fasce vegetazionali / Carta fitoclimatica', [
+            ('Carta fitoclimatica locale', self.cmbFitoclimateLayer),
+            ('', self.lblFitoclimateInfo),
         ])
         self.demBox = layer_box('Modelli digitali del terreno (DEM)', [
             ('Priorità dall’alto', self.lstDemLayers),
         ])
+        self.cmbDemMode = QComboBox()
+        self.cmbDemMode.addItem('DEM locali già caricati', 'local')
+        self.cmbDemMode.addItem('TINItaly automatico al buffer', 'automatic')
+        self.cmbDemMode.addItem('TINItaly locale già conservato', 'manual')
+        self.cmbDemMode.setToolTip('TINItaly fornisce quote numeriche a 10 m per l’Italia. '
+                                   'I DEM locali selezionati mantengono la priorità.')
+        self.btnDownloadDemArea = QPushButton('Seleziona TINItaly locale già conservato…')
+        self.btnDownloadDemArea.setToolTip('Apri un GeoTIFF TINItaly già conservato.')
+        self.lblDemInfo = QLabel('TINItaly: quote numeriche a 10 m. In modalità automatica il DEM viene preparato quando crei il buffer. '
+                                'I DEM locali selezionati mantengono la priorità. '
+                                'I riquadri disponibili nell’archivio vengono riutilizzati. © INGV, CC BY 4.0.')
+        self.lblDemInfo.setWordWrap(True)
+        self.lblDemInfo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        dem_form = self.demBox.layout()
+        dem_form.addRow(self.lblDemInfo)
+        area_form.addRow('DEM', self.cmbDemMode)
+        area_form.addRow(self.btnDownloadDemArea)
+        area_form.addRow('Accessibilità', self.chkUseOsmTrails)
+        area_form.addRow('Sentieri OSM', self.cmbOsmTrailMode)
+        area_form.addRow('Regione OSM', self.cmbOsmRegion)
+        area_form.addRow(self.chkShowOsmTrails)
+        area_form.addRow(self.lblOsmDownloadNotice)
+        area_form.addRow(self.lblOsmAttribution)
+        area_form.addRow('Fitoclima', self.cmbFitoclimateMode)
+        area_form.addRow(self.btnDownloadFitoclimateArea)
+        area_form.addRow(self.btnOpenGeolithology)
+        self.cmbDemMode.currentIndexChanged.connect(
+            lambda: self.btnDownloadDemArea.setVisible(self.cmbDemMode.currentData() == 'manual'))
+        self.btnDownloadDemArea.setVisible(False)
+        self.btnClearDownloadCache = QPushButton('Svuota cache…')
+        self.btnClearDownloadCache.setToolTip('Controlla e cancella le risposte scaricate da GeoLichen. '
+                                              'DEM e carte automatici sono facoltativi; dati manuali e file in uso restano protetti.')
+        layers_layout = gb_config.content_layout
+        self.cacheBox = layer_box('Cache dei download', [('', self.btnClearDownloadCache)])
 
         # ------------------------------------------------------------
         # PROFILO ITALIC - invariato, letto dalla pipeline
@@ -488,31 +649,34 @@ class MainDock(QDockWidget):
         self.setWidget(scroll)
 
     def set_search_area(self, area_name, custom_bbox=None, limit=True, auto_expand=True):
-        if hasattr(self, "cmbSearchArea"):
+        controls = (self.cmbSearchArea, self.txtBbox, self.chkLimitSearchArea, self.chkAutoExpandSearchArea)
+        states = [widget.blockSignals(True) for widget in controls]
+        try:
             idx = self.cmbSearchArea.findText(area_name or SearchAreaService.DEFAULT_AREA)
             if idx < 0:
                 idx = self.cmbSearchArea.findText(SearchAreaService.DEFAULT_AREA)
-            if idx >= 0:
-                self.cmbSearchArea.setCurrentIndex(idx)
-        if hasattr(self, "txtBbox"):
-            bbox = SearchAreaService.bbox_for(area_name or SearchAreaService.DEFAULT_AREA, custom_bbox)
-            if bbox:
-                self.txtBbox.setText(SearchAreaService.bbox_to_text(bbox))
-            self.txtBbox.setEnabled((area_name or "") == SearchAreaService.CUSTOM_AREA_NAME)
-        if hasattr(self, "chkLimitSearchArea"):
+            self.cmbSearchArea.setCurrentIndex(idx)
+            self.txtBbox.setText(str(custom_bbox or ''))
+            self.update_search_area_bbox()
             self.chkLimitSearchArea.setChecked(bool(limit))
-        if hasattr(self, "chkAutoExpandSearchArea"):
             self.chkAutoExpandSearchArea.setChecked(bool(auto_expand))
+        finally:
+            for widget, state in zip(controls, states):
+                widget.blockSignals(state)
 
     def update_search_area_bbox(self):
-        area = self.cmbSearchArea.currentText() if hasattr(self, "cmbSearchArea") else SearchAreaService.DEFAULT_AREA
-        if area == SearchAreaService.CUSTOM_AREA_NAME:
-            self.txtBbox.setEnabled(True)
-            return
-        bbox = SearchAreaService.bbox_for(area)
-        if bbox:
-            self.txtBbox.setText(SearchAreaService.bbox_to_text(bbox))
-        self.txtBbox.setEnabled(False)
+        area = self.cmbSearchArea.currentText()
+        custom = area == SearchAreaService.CUSTOM_AREA_NAME
+        polygon = area == SearchAreaService.POLYGON_AREA_NAME
+        for widget, visible in ((self.txtBbox, custom), (self.btnDrawSearchBox, custom),
+                                (self.cmbSearchBoundaryLayer, polygon)):
+            widget.setVisible(visible)
+            label = self._search_area_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(visible)
+        self.chkAutoExpandSearchArea.setEnabled(not polygon)
+        self.chkLimitSearchArea.setEnabled(not polygon)
+        self.txtBbox.setEnabled(custom)
 
 
     def set_status(self, text):
@@ -623,37 +787,6 @@ class MainDock(QDockWidget):
         self.lblItalicUrl.setText(profile.get('taxon_url') or '-')
 
 
-    def populate_accessibility_layer_list(self, layer_items):
-        """Popola la lista multi-layer accessibilità.
-
-        layer_items può contenere stringhe o tuple (label, checked).
-        Mostra i layer lineari utilizzabili dal motore delle distanze.
-        """
-        if not hasattr(self, "lstAccessibilityLayers") or self.lstAccessibilityLayers is None or sip.isdeleted(self.lstAccessibilityLayers):
-            return
-
-        previous_checked = set()
-        for i in range(self.lstAccessibilityLayers.count()):
-            item = self.lstAccessibilityLayers.item(i)
-            if item and item.checkState() == Qt.CheckState.Checked:
-                previous_checked.add(item.text())
-
-        self.lstAccessibilityLayers.blockSignals(True)
-        self.lstAccessibilityLayers.clear()
-        for entry in layer_items or []:
-            if isinstance(entry, (list, tuple)):
-                label = str(entry[0])
-                default_checked = bool(entry[1]) if len(entry) > 1 else False
-            else:
-                label = str(entry)
-                default_checked = False
-            item = QListWidgetItem(label)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if (label in previous_checked or default_checked) else Qt.CheckState.Unchecked)
-            self.lstAccessibilityLayers.addItem(item)
-        self.lstAccessibilityLayers.blockSignals(False)
-
-
     def populate_dem_layer_list(self, layer_names):
         if not hasattr(self, "lstDemLayers") or self.lstDemLayers is None or sip.isdeleted(self.lstDemLayers):
             return
@@ -685,16 +818,21 @@ class MainDock(QDockWidget):
         combo.blockSignals(False)
 
     def populate_layer_combos(self, layer_names):
-        combos = [self.cmbGeologyLayer, self.cmbSoilLayer, self.cmbTreesLayer, self.cmbTrailLayer, self.cmbVegetationBeltLayer]
+        combos = [self.cmbGeologyLayer, self.cmbSoilLayer, self.cmbTreesLayer]
         for combo in combos:
             if combo is None or sip.isdeleted(combo):
                 continue
             current = combo.currentText()
+            current_id = combo.currentData()
             combo.blockSignals(True)
             combo.clear()
             combo.addItem('')
-            combo.addItems(layer_names)
-            idx = combo.findText(current)
+            for entry in layer_names:
+                if isinstance(entry, (tuple, list)):
+                    combo.addItem(entry[0], entry[1])
+                else:
+                    combo.addItem(entry)
+            idx = combo.findData(current_id) if current_id else combo.findText(current)
             if idx >= 0:
                 combo.setCurrentIndex(idx)
             combo.blockSignals(False)

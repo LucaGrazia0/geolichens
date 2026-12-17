@@ -1,3 +1,5 @@
+import json
+
 from ..core.qgis_compat import LayerType
 from qgis.core import (
     QgsCoordinateReferenceSystem,
@@ -40,8 +42,10 @@ class EnvironmentOverlayService:
 
     def _is_explicit_rock_substrate_constraint(self, constraints):
         """True solo se il cartellino indica esplicitamente roccia/sassicolo."""
-        if str((constraints or {}).get("substrate_group") or "").lower() == "rock":
-            return True
+        constraints = constraints or {}
+        group = str(constraints.get("substrate_group") or "").lower()
+        if constraints.get("substrate_locked") or group in ("rock", "soil", "moss", "epiphyte", "lignicolous", "other"):
+            return group == "rock"
         txt = self._record_substrate_text(constraints)
         rock_terms = [
             "roccia",
@@ -53,8 +57,10 @@ class EnvironmentOverlayService:
         return any(term in txt for term in rock_terms)
 
     def _is_soil_substrate_constraint(self, constraints):
-        if str((constraints or {}).get("substrate_group") or "").lower() in ("soil", "moss"):
-            return True
+        constraints = constraints or {}
+        group = str(constraints.get("substrate_group") or "").lower()
+        if constraints.get("substrate_locked") or group in ("rock", "soil", "moss", "epiphyte", "lignicolous", "other"):
+            return group in ("soil", "moss")
         txt = self._record_substrate_text(constraints)
         soil_terms = [
             "suolo",
@@ -74,8 +80,9 @@ class EnvironmentOverlayService:
 
     def _is_epiphyte_substrate_constraint(self, constraints):
         constraints = constraints or {}
-        if str(constraints.get("substrate_group") or "").lower() in ("epiphyte", "lignicolous"):
-            return True
+        group = str(constraints.get("substrate_group") or "").lower()
+        if constraints.get("substrate_locked") or group in ("rock", "soil", "moss", "epiphyte", "lignicolous", "other"):
+            return group in ("epiphyte", "lignicolous")
         values = [constraints.get("substrate"), constraints.get("substrate_raw"), constraints.get("tree_raw"), constraints.get("tree_type")]
         txt = " ".join(str(v or "").lower() for v in values)
         ep_terms = ["scorza", "corteccia", "bark", "epif", "forofita", "tronco", "ramo", "legno", "wood"]
@@ -277,6 +284,14 @@ class EnvironmentOverlayService:
         if not self._layer_supports_fields(layer):
             return None
         field_names = [f.name() for f in layer.fields()]
+        # An explicit confirmed mapping must not be silently replaced by a
+        # derived GRUPPO_LITO or a different description field.
+        try:
+            mapping = json.loads(str(layer.customProperty('geolichen/environment_field/geology', '{}')))
+        except (TypeError, ValueError):
+            mapping = {}
+        if isinstance(mapping, dict) and selected_field in field_names and mapping.get('field') == selected_field:
+            return selected_field
 
         if 'GRUPPO_LITO' in field_names:
             return 'GRUPPO_LITO'

@@ -29,6 +29,7 @@ from qgis.core import (
 
 from ._shared_geo_utils import local_metric_crs
 from .overpass_transport import download_overpass
+from .overpass_provider import DEFAULT_ENDPOINT as DRESEL_DEFAULT_ENDPOINT
 
 
 @dataclass
@@ -51,12 +52,9 @@ class OsmSearchGeometryResult:
 class OsmSearchGeometryService:
     """Resolve a named locality to an OSM geometry near a geocoder anchor."""
 
-    DEFAULT_ENDPOINT = "https://overpass-api.de/api/interpreter"
+    DEFAULT_ENDPOINT = DRESEL_DEFAULT_ENDPOINT
     CACHE_VERSION = "osm_search_geometry_v3_robust"
-    FALLBACK_ENDPOINTS = (
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.private.coffee/api/interpreter",
-    )
+    FALLBACK_ENDPOINTS = ()  # Use only the selected service, including on refusal.
 
     TAG_FILTERS = {
         "municipality": (
@@ -134,7 +132,7 @@ class OsmSearchGeometryService:
     def __init__(self, endpoint=DEFAULT_ENDPOINT, timeout_s=5, cache_ttl_hours=24.0):
         self.endpoint = str(endpoint or self.DEFAULT_ENDPOINT)
         self.endpoints = tuple(dict.fromkeys((self.endpoint,) + self.FALLBACK_ENDPOINTS))
-        # Keep the lookup responsive, while allowing one short fallback request.
+        # Keep the selected regional service lookup responsive.
         self.timeout_s = max(3, min(8, int(timeout_s or 5)))
         self.cache_ttl_hours = max(0.0, float(cache_ttl_hours or 24.0))
 
@@ -433,7 +431,7 @@ class OsmSearchGeometryService:
     def _cache_path(self, name, canonical_type, lon, lat, radius, query):
         base = os.path.join(QgsApplication.qgisSettingsDirPath(), "geolichen_cache", "osm_search_geometry")
         os.makedirs(base, exist_ok=True)
-        signature = f"{self.CACHE_VERSION}|{canonical_type}|{self._normalise_name(name)}|{lon:.4f}|{lat:.4f}|{radius:.0f}|{query}"
+        signature = f"{self.CACHE_VERSION}|{self.endpoint}|{canonical_type}|{self._normalise_name(name)}|{lon:.4f}|{lat:.4f}|{radius:.0f}|{query}"
         key = hashlib.sha256(signature.encode("utf-8")).hexdigest()
         return os.path.join(base, key + ".json")
 

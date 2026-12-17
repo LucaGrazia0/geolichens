@@ -1,5 +1,10 @@
+import math
+
 from ..core.enum_utils import enum_value
-from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsPointXY, QgsProject, QgsRectangle
+from qgis.core import (
+    QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsCsException, QgsGeometry,
+    QgsPointXY, QgsProject, QgsRectangle,
+)
 
 from ..core.locality_geometry_engine import LocalityGeometryEngine
 from ..core.unified_geometry_strategy import UnifiedGeometryStrategyResolver
@@ -38,20 +43,20 @@ class InitialBoundaryService:
     DEFAULT_BUFFERS = {
         "municipality": None,
         "valley": 1500,
-        "pass": 250,
-        "summit": 150,
-        "summit_peak": 150,
-        "hill": 500,
+        "pass": 1000,
+        "summit": 500,
+        "summit_peak": 500,
+        "hill": 1000,
         "mountain_area": 1000,
         "mountain_group": 2500,
-        "meadow": 600,
+        "meadow": 750,
         "forest_area": 1000,
-        "refuge_malga": 150,
-        "hydro": 300,
-        "trail": 150,
-        "nearby_place": 500,
-        "generic_toponym": 500,
-        "locality": 500,
+        "refuge_malga": 500,
+        "hydro": 1500,
+        "trail": 750,
+        "nearby_place": 1000,
+        "generic_toponym": 1000,
+        "locality": 1000,
     }
 
 
@@ -304,8 +309,13 @@ class InitialBoundaryService:
 
     def _bbox_geometry(self, feature):
         bbox = feature.get("bbox") if isinstance(feature, dict) else None
-        if bbox and len(bbox) == 4:
-            return QgsGeometry.fromRect(QgsRectangle(bbox[0], bbox[1], bbox[2], bbox[3]))
+        if isinstance(bbox, (tuple, list)) and len(bbox) == 4:
+            try:
+                west, south, east, north = map(float, bbox)
+            except (TypeError, ValueError):
+                return None
+            if -180 <= west < east <= 180 and -90 <= south < north <= 90:
+                return QgsGeometry.fromRect(QgsRectangle(west, south, east, north))
         return None
 
 
@@ -609,28 +619,43 @@ class InitialBoundaryService:
                 parsed = float(value)
             except Exception:
                 continue
-            if parsed > 0:
+            if math.isfinite(parsed) and parsed > 0:
                 return parsed
         return None
 
-    def _circular_search_extent(self, feature, canonical_type):
-        """Create the requested circle at the selected locality's point.
+    @staticmethod
+    def _bbox_radius_from_center_m(bbox_geometry, center):
+        if bbox_geometry is None or not bbox_geometry.boundingBox().contains(center):
+            return None
+        metric = local_metric_crs(center)
+        transform = QgsCoordinateTransform(QgsCoordinateReferenceSystem("EPSG:4326"), metric, QgsProject.instance())
+        extent = QgsGeometry(bbox_geometry)
+        try:
+            extent.transform(transform)
+            center_metric = transform.transform(center)
+        except QgsCsException:
+            return None
+        return max(math.hypot(vertex.x() - center_metric.x(), vertex.y() - center_metric.y())
+                   for vertex in extent.vertices())
 
-        Source rectangles/polygons remain documentary evidence. They do not
-        control the shape, center or radius of the operational search area.
-        """
+    def _circular_search_extent(self, feature, canonical_type, bbox_geometry):
+        """Create a metric circle at the selected locality's point."""
         center = self._point_from_feature(feature)
         if center is None or center.isEmpty():
             raise ValueError("Punto della località non disponibile per il buffer circolare")
+        _, strategy = self.search_buffer_service.strategy_for(canonical_type)
+        extent_radius = (self._bbox_radius_from_center_m(bbox_geometry, center.asPoint())
+                         if "point_extent_margin_m" in strategy else None)
         plan = self.adaptive_search_geometry_engine.plan(
             canonical_type,
             decision="USE_POINT_BUFFER",
             source_kind="geocoder_point",
             source_accuracy_m=self._feature_accuracy_m(feature),
+            source_extent_radius_m=extent_radius,
         )
         radius = float(plan.point_radius_m)
         return (self._metric_buffer_in_wgs84(center, radius),
-                f"semantic_{canonical_type}_point_buffer_{radius:g}m")
+                f"semantic_{canonical_type}_point_buffer_{radius:g}m", plan)
 
     def resolve_locality(self, feature, ref_type="generic_toponym", locality_context=None):
         """Create the authoritative ``ResolvedLocality`` for this geocoder hit."""
@@ -709,16 +734,23 @@ class InitialBoundaryService:
         # All locality searches use the selected geocoder point by explicit policy.
         # Keep documentary geometry independent: no OSM polygon or provider
         # rectangle may replace this operational circle, even when available.
-        search_type = self.search_buffer_service.canonical_type(
-            getattr(interpretation, "feature_type", None) or semantic_type or ref_type
-        )
-        search, search_strategy = self._circular_search_extent(feature, search_type)
+        search_type = self.search_buffer_service.canonical_type(interpretation.feature_type)
+        if ref_type == "municipality" or feature.get("_geolichen_raw_ref_type") == "municipality":
+            search_type = "municipality"
+        elif search_type in ("generic_locality", "unknown"):
+            matched_type = self.geometry_engine.parser.parse(feature.get("text") or "", municipality).feature_type
+            search_type = (matched_type if matched_type not in ("generic_locality", "unknown")
+                           else self.search_buffer_service.canonical_type(semantic_type))
+        if search_type not in self.search_buffer_service.STRATEGIES:
+            search_type = "generic_locality"
+        search, search_strategy, adaptive_geometry_result = self._circular_search_extent(feature, search_type, bbox_geom)
         search_resolution = SearchGeometryResolutionResult(
             geometry=search,
             strategy=search_strategy,
             source="geocoder_point_buffer",
             metadata={
                 "resolution_order": "circular_locality_policy",
+                "radius_policy_version": "15.6.79",
                 "fallback_used": False,
                 "osm_lookup_skipped": True,
                 "center_source": "selected_geocoder_point",
@@ -730,17 +762,7 @@ class InitialBoundaryService:
 
         # Phase 15.2: produce a diagnostic-only AdaptiveBufferPlan.  It records
         # the values already used by the pipeline and does not modify geometry.
-        plan_feature_type = getattr(interpretation, "feature_type", None) or semantic_type or ref_type
-        try:
-            plan_geometry_type = str(getattr(osm_search_result, "geometry_type", "") or "").upper()
-        except Exception:
-            plan_geometry_type = ""
-        if not plan_geometry_type:
-            try:
-                qgis_type = enum_value(search.type()) if search is not None else -1
-            except Exception:
-                qgis_type = -1
-            plan_geometry_type = {0: "POINT", 1: "LINE", 2: "POLYGON"}.get(qgis_type, "UNKNOWN")
+        plan_geometry_type = self._geometry_type_name(search)
         altitude_ctx = feature.get("_geolichen_boundary_altitude") if isinstance(feature, dict) else None
         record_altitude_available = bool(
             isinstance(altitude_ctx, dict) and altitude_ctx.get("has_altitude")
@@ -750,9 +772,8 @@ class InitialBoundaryService:
         source_bbox_available = bool(
             isinstance(feature, dict) and feature.get("bbox")
         )
-        canonical_plan_type = self.search_buffer_service.canonical_type(plan_feature_type)
         geometry_decision = self.adaptive_buffer_decision_service.decide(
-            canonical_type=canonical_plan_type,
+            canonical_type=search_type,
             geometry_type=plan_geometry_type,
             selected_strategy=search_strategy,
             source=search_resolution.source,
@@ -760,32 +781,12 @@ class InitialBoundaryService:
             used_fallback=search_resolution.used_fallback,
             source_bbox_available=source_bbox_available,
         )
-        source_kind_for_plan = "unknown"
-        source_accuracy_for_plan = None
-        if geometry_decision.decision == self.adaptive_buffer_decision_service.USE_POINT_BUFFER:
-            source_kind_for_plan = "osm_point" if search_resolution.used_osm else "geocoder_point"
-            source_accuracy_for_plan = None if search_resolution.used_osm else self._feature_accuracy_m(feature)
-        elif geometry_decision.decision == self.adaptive_buffer_decision_service.USE_LINE_CORRIDOR:
-            source_kind_for_plan = "osm_line"
-        elif geometry_decision.decision == self.adaptive_buffer_decision_service.USE_OSM_POLYGON:
-            source_kind_for_plan = "osm_polygon"
-        elif geometry_decision.decision == self.adaptive_buffer_decision_service.USE_GEOCODER_BBOX:
-            source_kind_for_plan = "geocoder_bbox"
-        elif geometry_decision.decision == self.adaptive_buffer_decision_service.USE_ADMINISTRATIVE_EXTENT:
-            source_kind_for_plan = "administrative_extent"
-
-        adaptive_geometry_result = self.adaptive_search_geometry_engine.plan(
-            plan_feature_type,
-            decision=geometry_decision.decision,
-            source_kind=source_kind_for_plan,
-            source_accuracy_m=source_accuracy_for_plan,
-        )
         selected_radius_m = adaptive_geometry_result.point_radius_m
         adaptive_reasons = [f"strategy={search_strategy}"]
         adaptive_reasons.extend(adaptive_geometry_result.reasons)
         adaptive_behavior_changed = adaptive_geometry_result.behavior_changed
         adaptive_plan = self.search_buffer_service.build_adaptive_plan(
-            plan_feature_type,
+            search_type,
             geometry_source=search_resolution.source,
             geometry_type=plan_geometry_type,
             used_osm=search_resolution.used_osm,

@@ -81,7 +81,9 @@ class ItalicService:
         }
 
         if not normalized_name:
-            profile = self._fallback_profile(original_name, reason="taxon mancante")
+            profile = self._empty_profile(original_name, source="ITALIC non consultato")
+            profile["diagnostic"] = "missing_taxon"
+            diag.update(final_status="skipped", final_reason="taxon mancante")
             profile["diagnostic_info"] = self._ui_diag(diag)
             self._print_debug_summary(original_name, normalized_name, None, diag, profile)
             return profile

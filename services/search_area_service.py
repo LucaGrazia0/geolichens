@@ -56,10 +56,11 @@ class SearchAreaService:
 
     DEFAULT_AREA = "Lombardia"
     CUSTOM_AREA_NAME = "Personalizzata"
+    POLYGON_AREA_NAME = "Da layer poligonale"
 
     @classmethod
     def names(cls):
-        return list(cls.AREAS.keys()) + [cls.CUSTOM_AREA_NAME]
+        return list(cls.AREAS.keys()) + [cls.CUSTOM_AREA_NAME, cls.POLYGON_AREA_NAME]
 
     @classmethod
     def bbox_for(cls, name, custom_bbox=None):
@@ -76,7 +77,7 @@ class SearchAreaService:
             if len(vals) != 4:
                 return None
             xmin, ymin, xmax, ymax = vals
-            if xmin >= xmax or ymin >= ymax:
+            if not (-180 <= xmin < xmax <= 180 and -90 <= ymin < ymax <= 90):
                 return None
             return (xmin, ymin, xmax, ymax)
         except Exception:

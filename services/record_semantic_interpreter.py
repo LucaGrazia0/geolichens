@@ -1,5 +1,6 @@
 import re
 
+from .forest_type_service import ForestTypeService
 from .substrate_resolution_service import SubstrateResolutionService
 
 
@@ -64,6 +65,7 @@ class RecordSemanticInterpreter:
 
     def __init__(self):
         self.substrate_resolver = SubstrateResolutionService()
+        self.forest_type_service = ForestTypeService()
 
     def _txt(self, value):
         if value in [None, "", [], {}]:
@@ -98,6 +100,8 @@ class RecordSemanticInterpreter:
         text = self._txt(value)
         if not text:
             return None
+        if re.search(r"\bflysch\b", text):
+            return "misto"
         sil = self._has_any(text, self.SILICEOUS_TERMS)
         cal = self._has_any(text, self.CALCAREOUS_TERMS)
         if sil and cal:
@@ -118,10 +122,14 @@ class RecordSemanticInterpreter:
             "tree_group": "",
         }
         for genus, group in self.TREE_GROUPS.items():
-            if genus in text:
+            if re.search(r"\b" + genus + r"\b", text):
                 out["tree_type"] = genus
                 out["tree_group"] = group
                 break
+        if not out["tree_type"] and self.substrate_resolver.TREE_NAMES.search(text):
+            genus = self.forest_type_service.forest_traits_from_value(value).get("tree_type")
+            if genus in self.TREE_GROUPS:
+                out.update(tree_type=genus, tree_group=self.TREE_GROUPS[genus])
         if not out["tree_group"]:
             if any(k in text for k in ["latifog", "broadleaf"]):
                 out["tree_group"] = "latifoglia"
@@ -191,7 +199,7 @@ class RecordSemanticInterpreter:
             "soil": "suolo", "rock": "roccia", "epiphyte": "epifita",
             "lignicolous": "lignicolo", "moss": "muschio",
         }.get(resolution.group)
-        if legacy_substrate:
+        if legacy_substrate or resolution.locked:
             out["substrate"] = legacy_substrate
         if resolution.locked:
             out["record_locks"]["substrate"] = True
@@ -203,8 +211,10 @@ class RecordSemanticInterpreter:
 
         # Il forofita resta un attributo separato. Non può sovrascrivere un
         # substrato esplicito già risolto dal cartellino.
+        if not tree_raw and resolution.source in ("specimen_label_substrate", "ecological_notes") and resolution.group in ("epiphyte", "lignicolous"):
+            tree_raw = self.substrate_resolver.support_text(resolution)
         tree_info = self.tree_from_text(tree_raw)
-        if tree_info:
+        if tree_info.get("tree_type") or tree_info.get("tree_group"):
             out.update({k: v for k, v in tree_info.items() if v})
             out["record_locks"]["tree_type"] = True
             out["record_sources"]["tree_type"] = "cartellino"
@@ -212,7 +222,9 @@ class RecordSemanticInterpreter:
                 out["record_locks"]["tree_group"] = True
                 out["record_sources"]["tree_group"] = "cartellino"
 
-        rock = self.rock_from_text(rock_raw)
+        if not rock_raw and resolution.source in ("specimen_label_substrate", "ecological_notes") and resolution.group == "rock":
+            rock_raw = self.substrate_resolver.support_text(resolution)
+        rock = self.rock_from_text(rock_raw) or constraints.get("rock_type")
         if rock:
             out["rock_type"] = rock
             out["record_locks"]["rock_type"] = True
@@ -242,6 +254,8 @@ class RecordSemanticInterpreter:
                 continue
             if locks.get(key) or value not in [None, "", [], {}]:
                 merged[key] = value
+        if locks.get("substrate"):
+            merged["substrate"] = record_profile.get("substrate")
 
         merged["record_locks"] = locks
         merged["record_sources"] = record_profile.get("record_sources") or {}
@@ -257,7 +271,6 @@ class RecordSemanticInterpreter:
             fallback = self.substrate_resolver.resolve(italic_profile=italic_profile)
             merged.update(fallback.to_dict())
             legacy = {"soil": "suolo", "rock": "roccia", "epiphyte": "epifita", "lignicolous": "lignicolo", "moss": "muschio"}.get(fallback.group)
-            if legacy:
-                merged["substrate"] = legacy
+            merged["substrate"] = legacy
 
         return merged

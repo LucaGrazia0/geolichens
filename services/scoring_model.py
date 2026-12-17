@@ -239,7 +239,7 @@ class ScoringModel:
             "muschio": "moss",
             "muscicolo": "moss",
         }
-        supported = {"soil", "rock", "epiphyte", "lignicolous", "moss", "unknown"}
+        supported = {"soil", "rock", "epiphyte", "lignicolous", "moss", "other", "unknown"}
         for value in candidates:
             value = self._lower_text(value)
             value = aliases.get(value, value)
@@ -264,6 +264,7 @@ class ScoringModel:
             "epiphyte": "epiphyte",
             "lignicolous": "lignicolous",
             "moss": "moss",
+            "other": "generic",
             "unknown": "unknown",
         }
         persisted = self._lower_text(
@@ -375,6 +376,8 @@ class ScoringModel:
             "unknown": self.environment_score_unknown,
         }
         result = dispatch.get(pipeline, self.environment_score_unknown)(env)
+        if group == "other":
+            result["group"] = group
         result["resolved_group"] = group
         result["pipeline"] = pipeline
         result["substrate_source"] = env.get("substrate_source")

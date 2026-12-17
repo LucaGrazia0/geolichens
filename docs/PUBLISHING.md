@@ -1,16 +1,17 @@
-# Pubblicazione GeoLichen — 15.6.34
+# Pubblicazione GeoLichen — 15.6.37
 
 Il codice pubblico è su [GitHub](https://github.com/LucaGrazia0/geolichens),
 con Issues e controlli automatici attivi. L'invio al catalogo QGIS non è ancora
-stato effettuato. Questa release rimane **sperimentale**.
+stato effettuato. Questa release rimane **sperimentale**. La 15.6.37 è preparata localmente;
+il repository pubblico e i job Linux devono essere aggiornati per questa revisione.
 
 ## Stato e verifiche ancora necessarie
 
 - Il repository contiene soltanto codice, documentazione, licenza, icona e
   configurazione di sviluppo. Dataset, cache, snapshot, ZIP e cronologia privata
   non devono essere caricati nel repository sorgente.
-- Le suite sono passate nei runtime Linux/QGIS 3.40.15 e 4.2.3, con verifica
-  locale macOS/QGIS 3.44.9. La prova Windows e l'uso interattivo completo di
+- La 15.6.34 ha superato le suite Linux/QGIS 3.40.15 e 4.2.3. Per la
+  15.6.37 conserva i nuovi report locali macOS/QGIS 3.44.9 e riesegui i job Linux. La prova Windows e l'uso interattivo completo di
   QGIS 4 restano distinti e ancora da completare.
 - I metadati consentono QGIS 3.40–4.2. Non dichiarano supporto alle vecchie
   versioni 3.22 o a versioni future non verificate. L'intervallo non certifica
@@ -30,7 +31,7 @@ Nel Python di sviluppo separato installa `requirements/development.txt`.
 Nel Python di QGIS esegui, indicando quel Python per gli scanner:
 
 ```sh
-python -B tools/prepare_release.py --security-python /percorso/ambiente-sviluppo/bin/python --source-dir dist/geolichen-15.6.34-public-source
+python -B tools/prepare_release.py --security-python /percorso/ambiente-sviluppo/bin/python --source-dir dist/geolichen-15.6.37-public-source
 ```
 
 Su Windows l'interprete di sviluppo avrà normalmente un percorso come
@@ -38,7 +39,7 @@ Su Windows l'interprete di sviluppo avrà normalmente un percorso come
 per il QGIS da verificare. Non installare PyQt6 o gli scanner nel QGIS dell'utente.
 
 La procedura controlla i sorgenti, esegue la scansione offline e le suite,
-quindi genera `dist/geolichen-15.6.34.zip`, manifest SHA-256 e report.
+quindi genera `dist/geolichen-15.6.37.zip`, manifest SHA-256 e report.
 Qualsiasi errore bloccante impedisce la creazione del nuovo pacchetto.
 Gli avvisi Bandit di livello basso restano nel report e richiedono valutazione.
 

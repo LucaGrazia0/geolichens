@@ -1,5 +1,8 @@
 import re
+from qgis.core import QgsVariantUtils
+from .herbarium_transcription_service import PROFILE as HERBARIUM_PROFILE
 from .lithology_classifier_service import LithologyClassifierService
+from .substrate_resolution_service import SubstrateResolutionService
 
 
 class RecordConstraintsService:
@@ -20,15 +23,22 @@ class RecordConstraintsService:
             try:
                 if field_name in feature.fields().names():
                     v = feature[field_name]
-                    if v not in [None, ""]:
-                        return str(v).strip()
+                    if v is not None and not QgsVariantUtils.isNull(v):
+                        return str(v).strip() or None
             except Exception:
                 return None
             return None
 
-        record_substrate = _val(mapping_model.substrate)
-        record_rock_type = self._normalize_rock(_val(mapping_model.rock_type))
-        record_tree_type = _val(mapping_model.tree_type)
+        def _observed(field_name):
+            value = _val(field_name)
+            return None if SubstrateResolutionService.is_missing(value) else value
+
+        record_substrate = _observed(mapping_model.substrate)
+        if record_substrate and record_substrate == _observed('substrato_categoria_import'):
+            record_substrate = _observed('substrato_interpretato') or record_substrate
+        record_rock_raw = _observed(mapping_model.rock_type)
+        record_rock_type = self._normalize_rock(record_rock_raw)
+        record_tree_type = _observed(mapping_model.tree_type)
         record_elevation = _val(mapping_model.elevation)
 
         aspect_sources = []
@@ -41,12 +51,22 @@ class RecordConstraintsService:
             if v:
                 aspect_sources.append(v)
         record_aspect_raw = " | ".join(aspect_sources)
-        record_aspect = self._extract_aspect(record_aspect_raw)
+        if _val('gl_profilo_import') == HERBARIUM_PROFILE:
+            explicit_aspect = _val('esposizione_cartellino')
+            record_aspect = explicit_aspect if explicit_aspect in {'N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'} else None
+            record_aspect_raw = " | ".join(filter(None, (_val('habitat_originale'), _val('substrato_originale'),
+                                                       _val('localita_originale'))))
+        else:
+            record_aspect = self._extract_aspect(record_aspect_raw)
 
         normalized = {
             "substrate": self._normalize_substrate(record_substrate),
+            "substrate_raw": record_substrate,
             "rock_type": record_rock_type,
+            "rock_raw": record_rock_raw,
             "tree_type": self._normalize_text(record_tree_type),
+            "tree_raw": record_tree_type,
+            "ecological_notes": _val(getattr(mapping_model, "notes", None)),
             "elevation": record_elevation,
             "record_aspect": record_aspect,
             "record_aspect_raw": record_aspect_raw if record_aspect else None,
@@ -69,7 +89,7 @@ class RecordConstraintsService:
             explicit=True,
             raw_values={
                 "substrate": record_substrate,
-                "rock_type": _val(mapping_model.rock_type),
+                "rock_type": record_rock_raw,
                 "tree_type": record_tree_type,
                 "elevation": record_elevation,
                 "record_aspect": record_aspect_raw if record_aspect else None,
@@ -79,7 +99,7 @@ class RecordConstraintsService:
 
     def extract_italic_constraints(self, italic_profile):
         italic_profile = italic_profile or {}
-        substrata = italic_profile.get("substrata", []) or []
+        substrata = [] if italic_profile.get("substrate_locked") else (italic_profile.get("substrata") or [])
         substrate = self._normalize_substrate(substrata[0]) if substrata else None
         rock_type = self._normalize_rock(italic_profile.get("rock_type"))
         tree_type = self._normalize_text(italic_profile.get("tree_type"))

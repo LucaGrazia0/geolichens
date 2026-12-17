@@ -25,7 +25,7 @@ Il dizionario dei campi suggerisce l'associazione tramite nomi, alias, tipo e un
 | Geologia / Litologia | Campo descrittivo, per esempio LITOLOGIA, LITHOLOGY o GRUPPO_LITO | Confronto della litologia osservata con quella attesa; possibili informazioni indirette sulla reazione |
 | Suolo / Acidità | pH numerico o classe di reazione, per esempio PH, PH_H2O o REAZIONE | Confronto della reazione del suolo per gruppi pertinenti |
 | Alberi / Boschi | Tipo forestale o specie, per esempio TIP_RL, TIPO_FORESTALE o TREE_SPECIES | Contesto arboreo, compatibilità del supporto e distanza dal bosco |
-| Fasce vegetazionali | Descrizione della fascia, per esempio FASCIA_VEGETAZIONALE o VEGETATION_BELT | Filtro di compatibilità con la distribuzione altitudinale ITALIC quando manca la quota del record |
+| Fasce vegetazionali | Carta fitoclimatica con i campi `d_macrocli`, `d_macrocl1` e `d_macrocl2` | Confronto indicativo fra il termotipo del candidato e le fasce ITALIC della specie |
 | DEM | Banda raster delle quote, senza campo della tabella attributi | Quota del candidato e stima di pendenza/esposizione; confronto altitudinale e macroscore Terreno |
 | Accessibilità | Geometrie lineari dei layer scelti o dei percorsi OSM scaricati | Distanza dai percorsi, usata nel macroscore Accessibilità |
 
@@ -47,21 +47,20 @@ Questo confronto pH riguarda **terricoli e muscicoli**. Il pH del suolo non vien
 
 ### Alberi / Boschi
 
-Dal campo selezionato il plugin cerca di riconoscere il tipo arboreo e il contesto forestale. Legge il valore nel punto e calcola anche la distanza dal bosco cartografato più vicino.
+Dal campo selezionato GeoLichen cerca di riconoscere il tipo arboreo e il contesto forestale del candidato. Calcola la distanza dal bosco cartografato più vicino quando il substrato è corteccia, scorza, legno o legno morto. Il substrato riconosciuto sul cartellino ha la precedenza.
 
 - Per un **epifita**, confronta il supporto arboreo atteso con quello riconosciuto nel layer. Una carta dei tipi forestali è un'informazione indiretta: non dimostra quale albero fosse presente nel punto preciso.
 - Per un **lignicolo**, il bosco può sostenere la plausibilità del contesto, ma non certifica la presenza di legno morto.
+- Quando il cartellino lascia il substrato indeterminato e tra i substrati di un profilo **ITALIC misto** compare un'opzione arborea o legnosa, la vicinanza al bosco può dare un contributo debole all'habitat. Il substrato del record rimane indeterminato.
 - Per i gruppi **non legnosi**, non attribuisce un bonus arboreo generico. La copertura forestale può eventualmente contribuire al confronto di habitat quando è pertinente.
 
 Non trovare un poligono di bosco non prova l'assenza di alberi isolati. Per i gruppi legnosi il motore evita anche di contare nuovamente lo stesso poligono come una seconda conferma indipendente dell'habitat.
 
 ### Fasce vegetazionali
 
-Il campo deve indicare una fascia riconosciuta, per esempio collinare, montana, subalpina, alpina o nivale. Il modello associa queste classi a intervalli altitudinali convenzionali e confronta la sovrapposizione con la distribuzione altitudinale della specie ricavata da ITALIC.
+GeoLichen legge la **Carta fitoclimatica d’Italia** nel poligono che contiene il candidato. Il macroclima determina quale campo descrive il termotipo. Questo viene confrontato con le fasce ordinali **1–6** di ITALIC, con esito coerente, parziale, fuori intervallo indicativo o non valutabile. La stessa lettura vale per la carta scaricata e per il GeoPackage locale. [Campi, sorgenti e corrispondenze](FITOCLIMATICA.md).
 
-Il filtro viene applicato **quando manca una quota originale del record utilizzabile**. Se il record contiene una quota valida, questo filtro di fascia non viene usato. Se mancano l'intervallo ITALIC o una fascia riconosciuta, non viene introdotta un'esclusione attraverso quel confronto.
-
-La fascia è quindi un possibile **filtro preliminare**, non un quinto macroscore. Una carta di uso del suolo o fitoclimatica richiede una corrispondenza documentata prima di essere usata come carta delle fasce richieste.
+Il confronto è consultabile nella griglia e nel report. La quota del cartellino e il DEM continuano a fornire il controllo altimetrico.
 
 ### DEM: quota, pendenza ed esposizione
 
@@ -88,11 +87,11 @@ GeoLichen usa questi dati per riconoscere le preferenze e scegliere i confronti 
 | Substrato: roccia, suolo, muschio, corteccia o legno | Definisce il gruppo ecologico e il peso dei confronti pertinenti |
 | Preferenza litologica / reazione riconosciuta | Confronto con litologia e, per i gruppi adatti, reazione del suolo |
 | Indicazioni sul supporto arboreo | Confronto con tipo arboreo/forestale riconosciuto e contesto del bosco |
-| Distribuzione altitudinale | Possibile filtro con le fasce vegetazionali quando manca la quota del record |
+| Distribuzione altitudinale | Confronto indicativo tra le fasce ITALIC e il termotipo del poligono fitoclimatico |
 | Habitat forestale o aperto | Confronto con copertura arborea effettivamente osservata, nei casi applicabili |
 | Luce, aridità, eutrofizzazione e altri tratti | Informazioni consultabili; non diventano automaticamente misure territoriali o ulteriori macroscore |
 
-La preferenza di reazione può essere riassunta in acida, basica o ampia quando il profilo lo consente. **Una classe ITALIC non viene letta come un valore di pH di laboratorio.** Le classi altitudinali possono essere convertite dal modello in intervalli convenzionali, non in limiti geografici universali.
+La preferenza di reazione può essere riassunta in acida, basica o ampia quando il profilo lo consente. **Una classe ITALIC non viene letta come un valore di pH di laboratorio.** Nel confronto fitoclimatico le fasce ITALIC sono trattate come classi ordinali.
 
 Nel pannello attuale non c'è un ingresso generico che misuri automaticamente umidità, illuminazione o deposizione di azoto in ogni candidato. Il confronto di habitat richiede un'evidenza del punto: caricare il profilo della specie non basta. Per esempio, l'umidità può essere confrontata solo se esiste un'osservazione pertinente disponibile; non viene misurata dal solo DEM.
 

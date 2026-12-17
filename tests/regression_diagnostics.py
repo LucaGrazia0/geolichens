@@ -85,14 +85,53 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual(service.records[-1]['status'], 'error')
         self.assertGreaterEqual(service.records[-1]['duration_s'], 0)
 
+    def test_consecutive_ecological_phases_keep_timing_and_failure(self):
+        service = PerformanceService()
+        with self.assertRaises(ValueError):
+            with service.measure('calcolo_ecologico'), service.measure_phases() as phase:
+                phase('ecologia_griglia')
+                phase('ecologia_indice_sentieri', details={'punti_griglia': 100})
+                raise ValueError('Indice non disponibile')
+        grid, trails, total = service.records
+        self.assertEqual(grid['details']['punti_griglia'], 100)
+        self.assertEqual([grid['status'], trails['status'], total['status']], ['ok', 'error', 'error'])
+        self.assertLessEqual(grid['duration_s'] + trails['duration_s'], total['duration_s'])
+        self.assertFalse(service._active)
+
+    def test_repeated_timings_create_one_record_with_call_counts(self):
+        service = PerformanceService()
+        with service.measure_repeated('ecologia_campionamento_e_punteggi') as measure:
+            with measure('campionamento_geologia'):
+                pass
+            with self.assertRaises(ValueError):
+                with measure('campionamento_geologia'):
+                    raise ValueError('Errore di lettura')
+            self.assertFalse(service.records)
+        record, = service.records
+        self.assertEqual(record['details'], {'chiamate': 2, 'errori_chiamate': 1})
+        self.assertEqual(record['status'], 'error')
+        self.assertEqual(record['context']['parent_operation'], 'ecologia_campionamento_e_punteggi')
+        self.assertGreaterEqual(record['duration_s'], 0)
+
     def test_dialog_updates_only_scoped_diagnostic_setting(self):
         from qgis.PyQt.QtWidgets import QMainWindow
         from types import SimpleNamespace
         window = QMainWindow()
         iface = SimpleNamespace(mainWindow=lambda: window)
         with patch.object(diagnostics, 'enabled', return_value=False), patch.object(diagnostics, 'set_enabled') as setter:
-            dialog = PerformanceDialog(iface, PerformanceService())
+            service = PerformanceService()
+            with service.measure('calcolo_ecologico'), service.measure_phases() as phase:
+                phase('ecologia_griglia')
+                phase('ecologia_indice_sentieri')
+                phase('ecologia_campionamento_e_punteggi')
+                with service.measure_repeated('ecologia_campionamento_e_punteggi') as measure:
+                    with measure('campionamento_dem_quota'):
+                        pass
+            dialog = PerformanceDialog(iface, service)
             setter.assert_not_called()
+            self.assertEqual([dialog.table.item(i, 0).text().strip() for i in range(dialog.table.rowCount())],
+                             ['Calcolo ecologico', 'Griglia iniziale', 'Indice dei sentieri',
+                              'Campionamento e punteggi', 'DEM — quota'])
             dialog.chkDiagnostics.setChecked(True)
             setter.assert_called_once_with(True)
             self.assertIn('qgis', dialog._environment())

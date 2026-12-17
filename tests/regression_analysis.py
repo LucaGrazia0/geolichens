@@ -35,14 +35,58 @@ from geolichen.services.ecology_engine import EcologyEngine
 from geolichen.services.environmental_evidence_service import EnvironmentalEvidenceService
 from geolichen.services.habitat_suitability_service import HabitatSuitabilityService
 from geolichen.services.model_uncertainty_service import ModelUncertaintyService
+from geolichen.services.performance_service import PerformanceService
 from geolichen.services.scoring_model import ScoringModel
 from geolichen.services.solution_stability_service import SolutionStabilityService
+from geolichen.services.substrate_resolution_service import SubstrateResolutionService
+
+
+class SubstrateResolutionRegression(unittest.TestCase):
+    def test_historical_support_names_and_ambiguous_values(self):
+        resolver = SubstrateResolutionService()
+        italic = {"substrata": ["lignicolo"]}
+        by_group = {
+            "rock": ("granito", "gneiss", "calcare", "dolomia", "quarzite", "scisto", "ardesia", "arenaria",
+                     "basalto", "serpentinite", "sasso", "ciottoli", "rupi", "muro a secco", "sax."),
+            "soil": ("terra", "lettiera", "terriccio", "terr.", "non su roccia, ma su lettiera"),
+            "epiphyte": ("cort.", "epif.", "abete rosso", "Fagus sylvatica", "rami di larice"),
+            "moss": ("musc.", "briofite", "sfagno", "Sphagnum", "su muschio su roccia"),
+            "lignicolous": ("lign.", "rami morti di larice", "legno morto con corteccia", "corteccia persistente su ramo morto"),
+            "other": ("cemento", "calcestruzzo", "terracotta", "terra cotta", "tegole", "foglie", "fungo", "ossa", "escrementi"),
+            "unknown": ("roccia con muschio", "non su roccia", "tronco", "pascolo", "macereto", "affioramento"),
+        }
+        for group, values in by_group.items():
+            for value in values:
+                with self.subTest(value=value):
+                    result = resolver.resolve(substrate=value, italic_profile=italic)
+                    self.assertEqual(result.group, group)
+                    self.assertEqual(result.raw, value)
+                    self.assertTrue(result.locked)
+        for value in (None, " ", "n.d.", "—", "N/A", "NULL"):
+            with self.subTest(placeholder=value):
+                self.assertEqual(resolver.resolve(substrate=value, italic_profile=italic).source, "ITALIC")
+
+    def test_notes_require_a_direct_support_statement(self):
+        resolver = SubstrateResolutionService()
+        italic = {"substrata": ["lignicolo"]}
+        for note, group in (
+            ("Raccolto su granito vicino a un faggio", "rock"),
+            ("Tra i massi; su muschio su roccia", "moss"),
+            ("Trovato su terriccio", "soil"),
+            ("Substrato: supporto incerto", "unknown"),
+        ):
+            with self.subTest(note=note):
+                result = resolver.resolve(notes=note, italic_profile=italic)
+                self.assertEqual((result.group, result.source, result.locked), (group, "ecological_notes", True))
+        for note in ("tra i massi", "presenza di rocce e faggeta", "su versante erboso"):
+            with self.subTest(note=note):
+                self.assertEqual(resolver.resolve(notes=note, italic_profile=italic).source, "ITALIC")
 
 
 class FullStability(SolutionStabilityService):
     """Independent all-pairs reference; no compact-cluster shortcut."""
 
-    def _dbscan(self, nodes, distance_func, eps_m, min_samples=2):
+    def _dbscan(self, nodes, distance_func, eps_m, min_samples=2, checkpoint=None):
         neighbours = []
         for node in nodes:
             near = []
@@ -361,6 +405,56 @@ class SpatialAnalysis(unittest.TestCase):
         self.assertEqual(result["context"]["type"], "pass")
         self.assertEqual(sum(row["rank"] == 1 for row in result["display_features"]), 1)
 
+    def test_refinement_reuses_the_trail_index_within_each_analysis(self):
+        trails = QgsVectorLayer("LineString?crs=EPSG:4326&field=highway:string", "Sentieri", "memory")
+        feature = QgsFeature(trails.fields())
+        feature.setAttributes(["path"])
+        feature.setGeometry(QgsGeometry.fromPolylineXY([self.xy(-100, 0), self.xy(100, 0)]))
+        self.assertTrue(trails.dataProvider().addFeatures([feature])[0])
+        options = dict(trail_layers=[trails], _candidate_points=[self.xy(-10, 0), self.xy(10, 0)],
+                       _adaptive_refinement=True, grid_step_m=30)
+        with patch.object(self.service, "_prepare_accessibility_contexts_v293",
+                          wraps=self.service._prepare_accessibility_contexts_v293) as prepare:
+            result = self.run_analysis(**options)
+            self.assertEqual(result["adaptive_refinement"]["levels"], 2)
+            self.assertIsNotNone(result["best_env"]["trail_dist_m"])
+            prepare.assert_called_once()
+            repeated = self.run_analysis(**options)
+            self.assertEqual(prepare.call_count, 2)
+            self.assertEqual(repeated["features"], result["features"])
+
+    def test_sampling_timings_cover_only_the_initial_grid_and_preserve_results(self):
+        self.profile["substrate_group"] = "epiphyte"
+        geology = self.polygon("Geologia", "&field=lito:string", ["granito"])
+        soil = self.polygon("Suolo", "&field=PH:double", [6.0])
+        forest = self.polygon("Bosco", "&field=tipo:string", ["abete"])
+        fitoclimate = self.polygon(
+            "Fitoclima", "&field=d_macrocli:string&field=d_macrocl1:string&field=d_macrocl2:string",
+            ["macroclima temperato", "oromediterraneo", "orotemperato"])
+        trail = QgsVectorLayer("LineString?crs=EPSG:4326&field=highway:string", "Sentieri", "memory")
+        feature = QgsFeature(trail.fields())
+        feature.setAttributes(["path"])
+        feature.setGeometry(QgsGeometry.fromPolylineXY([self.xy(-100, 0), self.xy(100, 0)]))
+        self.assertTrue(trail.dataProvider().addFeatures([feature])[0])
+        options = dict(dem_layer=self.dem(), geology_layer=geology, geology_field="lito", soil_layer=soil,
+                       soil_field="PH", trees_layer=forest, trees_field="tipo", fitoclimate_layer=fitoclimate,
+                       trail_layers=[trail], _candidate_points=[self.xy(-1, 0), self.xy(1, 0)],
+                       _adaptive_refinement=True, grid_step_m=30)
+        reference = self.run_analysis(**options)
+        service = PerformanceService()
+        with service.measure_phases() as phase, service.measure_repeated("ecologia_campionamento_e_punteggi") as sample:
+            result = self.run_analysis(**options, _advance_phase=phase, _measure_sample=sample)
+        self.assertTrue(result["adaptive_refinement"]["applied"])
+        self.assertEqual(result["features"], reference["features"])
+        self.assertEqual(self.comparable(result["uncertainty"]), self.comparable(reference["uncertainty"]))
+        timings = {row["operation"]: row for row in service.records}
+        operations = ("dem_quota", "dem_terreno", "geologia", "suolo", "bosco", "distanza_bosco", "fitoclima",
+                      "distanza_sentieri", "score_ecologico", "gss")
+        subphases = [timings["campionamento_" + operation] for operation in operations]
+        self.assertTrue(all(row["details"]["chiamate"] == 2 for row in subphases))
+        self.assertLessEqual(sum(row["duration_s"] for row in subphases),
+                             timings["ecologia_campionamento_e_punteggi"]["duration_s"])
+
     def test_range_reaches_official_terrain_and_ranking(self):
         self.profile.update(record_altitude_min=1500, record_altitude_max=1600)
         result = self.run_analysis(dem_layer=self.dem())
@@ -388,6 +482,7 @@ class SpatialAnalysis(unittest.TestCase):
             self.assertEqual(context.call_count, 1)
 
     def test_forest_geometry_cache_is_not_reused_after_layer_edits(self):
+        self.profile["substrate_group"] = "epiphyte"
         forest = self.polygon("Forest", "&field=tree:string", ["abete"])
         first = self.run_analysis(trees_layer=forest, trees_field="tree")
         self.assertEqual(first["best_env"]["forest_dist_m"], 0)
@@ -398,6 +493,44 @@ class SpatialAnalysis(unittest.TestCase):
         forest.updateExtents()
         second = self.run_analysis(trees_layer=forest, trees_field="tree")
         self.assertIsNone(second["best_env"]["forest_dist_m"])
+
+    def test_forest_distance_requires_woody_record_or_an_unlocked_italic_option(self):
+        forest = self.polygon("Forest", "&field=tree:string", ["abete"])
+        cases = (
+            ("Scorza", ["saxicolo"], True),
+            ("Legno", ["terricolo"], True),
+            ("Legno morto", ["terricolo"], True),
+            ("Suolo", ["epifita", "terricolo"], False),
+            ("Roccia", ["saxicolo", "lignicolo"], False),
+            ("Supporto non identificato", ["lignicolo"], False),
+            (None, ["epifita", "saxicolo"], True),
+            (None, ["saxicolo", "bosco"], True),
+            (None, ["terricolo"], False),
+        )
+        for observed, substrata, enabled in cases:
+            with self.subTest(observed=observed, substrata=substrata):
+                italic = {"substrata": substrata, "habitat": ["bosco"]}
+                resolution = SubstrateResolutionService().resolve(substrate=observed, italic_profile=italic)
+                self.profile = {**italic, **resolution.to_dict(), "italic_profile": italic}
+                with patch.object(self.service, "_distance_to_nearest_feature_m",
+                                  wraps=self.service._distance_to_nearest_feature_m) as distance:
+                    result = self.run_analysis(trees_layer=forest, trees_field="tree")
+                self.assertEqual(distance.call_count, 2 if enabled else 0)
+                self.assertEqual(result["best_env"]["forest_dist_m"], 0.0 if enabled else None)
+                self.assertTrue(result["best_env"]["tree_type"])
+                self.assertEqual(result["best_env"]["substrate_group"], resolution.group)
+
+    def test_mixed_italic_distance_contributes_as_habitat_without_resolving_substrate(self):
+        forest = self.polygon("Forest", "&field=tree:string", ["abete"])
+        italic = {"substrata": ["saxicolo", "lignicolo"]}
+        resolution = SubstrateResolutionService().resolve(italic_profile=italic)
+        self.profile = {**italic, **resolution.to_dict(), "italic_profile": italic}
+        result = self.run_analysis(trees_layer=forest)
+        env = result["best_env"]
+        self.assertEqual(env["forest_distance_source"], "italic_mixed_substrates")
+        self.assertEqual(env["substrate_group"], "unknown")
+        self.assertEqual(env["environmental_habitat_score"], 70.0)
+        self.assertIsNone(env["environmental_tree_score"])
 
     def test_geodesic_reuse_matches_fresh_measurement(self):
         model = ModelUncertaintyService()

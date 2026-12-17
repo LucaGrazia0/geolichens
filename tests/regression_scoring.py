@@ -197,6 +197,37 @@ class EvidenceRegression(unittest.TestCase):
         self.assertAlmostEqual(sum(row["contribution"] or 0.0 for row in rows), env["environmental_score"])
         self.assertEqual(env["environmental_sources"]["lithology"], "candidate_lithology")
 
+    def test_geology_report_separates_direct_lithology_and_excluded_soil_ph(self):
+        env = self.scored(
+            profile={"rock_type": "siliceo"},
+            env={"rock_type": "siliceo", "rock_raw": "Graniti e granodioriti",
+                 "geology_source": "Carta geolitologica dell’area", "geology_field": "descrizione",
+                 "soil_ph_num": 5.2, "soil_source": "Carta pedologica", "soil_ph_field": "PH_1M"},
+        )
+        report = ExplainabilityService().build_report({"rank": 1, "env": env}, [])
+        rows = {row["component"]: row for row in report["provenance"]["sources"]}
+        self.assertEqual(rows["Litologia"]["status"], "Utilizzata")
+        self.assertEqual(rows["Litologia"]["source"], "Carta geolitologica dell’area")
+        self.assertIn("Campo descrizione", rows["Litologia"]["evidence"])
+        self.assertIn("Graniti e granodioriti", rows["Litologia"]["detail"])
+        self.assertEqual(rows["Suolo / pH"]["status"], "Non utilizzata")
+        self.assertIn("Campo PH_1M", rows["Suolo / pH"]["evidence"])
+        self.assertIsNone(env["environmental_ph_score"])
+
+    def test_soil_report_traces_lithology_used_only_as_a_ph_proxy(self):
+        env = self.scored("soil", env={"rock_type": "siliceo", "litho_soil_ph": "acid",
+                                        "expected_ph": "acid", "geology_source": "Carta nazionale",
+                                        "geology_field": "descrizione"})
+        report = ExplainabilityService().build_report({"rank": 1, "env": env}, [])
+        rows = {row["component"]: row for row in report["provenance"]["sources"]}
+        scores = {row["key"]: row for row in report["environment_rows"]}
+        self.assertEqual(scores["lithology"]["status"], "rilevata")
+        self.assertIn("Riferimento ecologico non determinato", scores["lithology"]["reason"])
+        self.assertEqual(rows["Litologia"]["status"], "Utilizzata come proxy pH")
+        self.assertEqual(rows["Suolo / pH"]["status"], "Utilizzata")
+        self.assertEqual(rows["Suolo / pH"]["source"], "Stima da litologia · Carta nazionale")
+        self.assertEqual(env["environmental_ph_score"], 100)
+
     def test_macro_weights_and_output_aliases_are_preserved(self):
         env = self.scored(profile={"rock_type": "siliceo"}, env={"rock_type": "siliceo"})
         self.assertEqual(self.model.MACRO_WEIGHTS, dict.fromkeys(

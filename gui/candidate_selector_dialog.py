@@ -23,8 +23,12 @@ class CandidateSelectorDialog(QDialog):
     - callback opzionale per preview bbox/centro sulla mappa.
     """
 
+    SKIP_BATCH_RECORD = 2
+    MANUAL_BATCH_RECORD = 3
+
     def __init__(self, candidates, parent=None, title="Seleziona località", preview_callback=None,
-                 search_callback=None, query='', area_search_callback=None):
+                 search_callback=None, query='', area_search_callback=None, batch_review=False,
+                 allow_buffer=True):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(1100, 460)
@@ -33,15 +37,13 @@ class CandidateSelectorDialog(QDialog):
         self.preview_callback = preview_callback
         self.search_callback = search_callback
         self.area_search_callback = area_search_callback
+        self.batch_review = batch_review
+        self.allow_buffer = allow_buffer
         self.search_aliases = []
 
         layout = QVBoxLayout(self)
 
-        count_text = ('È stata trovata una località. ' if len(self.candidates) == 1
-                      else f'Sono state trovate {len(self.candidates)} località candidate. ')
-        self.intro = QLabel(count_text +
-            'Verifica la località e seleziona «Crea buffer» per proseguire. '
-            'Puoi confermare anche con doppio click oppure annullare per usare gli strumenti manuali.')
+        self.intro = QLabel('')
         self.intro.setWordWrap(True)
         layout.addWidget(self.intro)
         self.query_edit = QLineEdit(query)
@@ -84,11 +86,21 @@ class CandidateSelectorDialog(QDialog):
 
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Crea buffer')
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(self.candidates))
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(self.allow_buffer and bool(self.candidates))
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setAutoDefault(False)
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('Annulla')
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setToolTip('Usa la località selezionata per definire l’area di ricerca.')
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setToolTip('Annulla questo passaggio senza confermare i dati.')
+        if self.batch_review:
+            cancel = self.buttons.button(QDialogButtonBox.StandardButton.Cancel)
+            cancel.setText('Annulla sequenza')
+            cancel.setToolTip('Ferma l’analisi. Potrai riprendere dallo stesso campione.')
+            self.skip_button = self.buttons.addButton('Salta campione', QDialogButtonBox.ButtonRole.ActionRole)
+            self.skip_button.setToolTip('Lascia il campione da verificare e passa al successivo.')
+            self.skip_button.clicked.connect(lambda: self.done(self.SKIP_BATCH_RECORD))
+            self.manual_button = self.buttons.addButton('Passa al manuale', QDialogButtonBox.ButtonRole.ActionRole)
+            self.manual_button.setToolTip('Metti in pausa la sequenza e apri gli strumenti manuali per questa riga.')
+            self.manual_button.clicked.connect(lambda: self.done(self.MANUAL_BATCH_RECORD))
         self.buttons.accepted.connect(self._accept_selection)
         self.buttons.rejected.connect(self.reject)
         layout.addWidget(self.buttons)
@@ -96,8 +108,11 @@ class CandidateSelectorDialog(QDialog):
     def _populate(self):
         count_text = ('È stata trovata una località. ' if len(self.candidates) == 1
                       else f'Sono disponibili {len(self.candidates)} località candidate. ')
-        self.intro.setText(count_text + 'Verifica la località e seleziona «Crea buffer» per proseguire. '
-                           'Puoi modificare il nome per approfondire la ricerca oppure annullare per usare gli strumenti manuali.')
+        instructions = ('Puoi passare al manuale, saltare il campione oppure annullare la sequenza.' if self.batch_review else
+                        'Puoi modificare il nome o annullare per usare gli strumenti manuali.')
+        next_step = ('Verifica la località e seleziona «Crea buffer» per proseguire. ' if self.allow_buffer else
+                     'I riferimenti servono a individuare il percorso sulla mappa. ')
+        self.intro.setText(count_text + next_step + instructions)
         self.table.setRowCount(len(self.candidates))
         for row, feature in enumerate(self.candidates):
             self._set_item(row, 0, "✓" if row == 0 and not feature.get('_geolichen_partial_name') else "")
@@ -157,7 +172,7 @@ class CandidateSelectorDialog(QDialog):
             self.search_button.setEnabled(True)
             self.area_search_button.setEnabled(True)
             self.buttons.setEnabled(True)
-            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(bool(self.candidates))
+            self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(self.allow_buffer and bool(self.candidates))
             self.table.setEnabled(True)
 
     def _set_item(self, row, col, text):
@@ -247,6 +262,8 @@ class CandidateSelectorDialog(QDialog):
         self._accept_selection()
 
     def _accept_selection(self):
+        if not self.allow_buffer:
+            return
         row = self._current_row()
         self.selected_feature = self.candidates[row] if 0 <= row < len(self.candidates) else None
         if self.selected_feature is not None:

@@ -11,6 +11,8 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
+import re
 import time
 from dataclasses import dataclass
 from typing import Optional
@@ -33,6 +35,8 @@ from qgis.core import (
 
 from ._shared_geo_utils import local_metric_crs
 from .overpass_transport import download_overpass
+from .overpass_provider import (DEFAULT_ENDPOINT as DRESEL_DEFAULT_ENDPOINT,
+                                LEGACY_GLOBAL_ENDPOINTS, LEGACY_UNKNOWN_ENDPOINT, region_name)
 
 
 @dataclass
@@ -52,7 +56,8 @@ class OsmTrailResult:
 class OsmTrailService:
     """Download and parse OSM trail ways inside an existing SearchGeometry."""
 
-    DEFAULT_ENDPOINT = "https://overpass-api.de/api/interpreter"
+    DRESEL_SPLIT_KM2 = 2_500
+    DEFAULT_ENDPOINT = DRESEL_DEFAULT_ENDPOINT
     HIGHWAY_VALUES = (
         "path",
         "track",
@@ -67,17 +72,13 @@ class OsmTrailService:
     ARCHIVE_MAX_AGE_HOURS = 30 * 24
     FAILURE_RETRY_SECONDS = 60
     _recent_failures = {}
-    FALLBACK_ENDPOINTS = (
-        "https://overpass-api.de/api/interpreter",
-        "https://overpass.private.coffee/api/interpreter",
-    )
+    FALLBACK_ENDPOINTS = ()  # Use only the selected service, including on refusal.
 
     def __init__(
         self,
         endpoint: str = DEFAULT_ENDPOINT,
         timeout_s: int = 25,
         query_margin_m: float = 50.0,
-        max_area_km2: float = 150.0,
         cache_ttl_hours: float = 24.0,
         wait_timeout_s: float = 60.0,
     ):
@@ -87,12 +88,13 @@ class OsmTrailService:
         # Queue time and transfer are separate from the declared query runtime.
         self.wait_timeout_s = max(self.timeout_s + 2.0, float(wait_timeout_s))
         self.query_margin_m = max(0.0, float(query_margin_m or 0.0))
-        self.max_area_km2 = max(0.1, float(max_area_km2 or 150.0))
         self.cache_ttl_hours = max(0.0, float(cache_ttl_hours or 24.0))
 
-    def fetch(self, search_geometry, source_crs=None) -> OsmTrailResult:
+    def fetch(self, search_geometry, source_crs=None, feedback=None) -> OsmTrailResult:
         started = time.monotonic()
         try:
+            if feedback is not None and feedback.isCanceled():
+                return self._failure('Download sentieri annullato dall’utente.', started)
             if search_geometry is None or search_geometry.isEmpty():
                 return self._failure("SearchGeometry assente o vuota", started)
 
@@ -124,22 +126,41 @@ class OsmTrailService:
                 geom_wgs = self._transform(geom_m, metric, wgs84)
 
             rect_wgs = geom_wgs.boundingBox()
-            rect_m = geom_m.boundingBox()
-            area_km2 = max(0.0, rect_m.width() * rect_m.height() / 1_000_000.0)
             bbox = (rect_wgs.yMinimum(), rect_wgs.xMinimum(), rect_wgs.yMaximum(), rect_wgs.xMaximum())
 
             if not self._bbox_plausible(bbox):
                 return self._failure("Bounding box OSM non plausibile", started, bbox=bbox)
-            if area_km2 > self.max_area_km2:
-                return self._failure(
-                    f"Area Overpass troppo estesa ({area_km2:.1f} km²; limite {self.max_area_km2:.1f} km²)",
-                    started,
-                    bbox=bbox,
-                )
-
             query = self.build_query(bbox)
             cache_path = self._cache_path(bbox, query)
             payload = self._read_cache(cache_path)
+            used_cache_path = cache_path
+            # Pre-Dresel exact-query archives remain usable without being
+            # relabelled, redated or copied into a new provider namespace.
+            legacy_path = None
+            if payload is None and region_name(self.endpoint):
+                legacy_key = hashlib.sha256((self.CACHE_VERSION + repr(tuple(round(float(v), 5) for v in bbox))
+                                             + query).encode('utf-8')).hexdigest()
+                legacy_path = str(Path(cache_path).parent / (legacy_key + '.json'))
+                legacy_payload = self._read_cache(legacy_path)
+                if legacy_payload is not None:
+                    payload, used_cache_path = legacy_payload, legacy_path
+            covering = False
+            cache_notice = None
+            cache_endpoint = (self._archive_endpoint(used_cache_path, LEGACY_UNKNOWN_ENDPOINT)
+                              if used_cache_path != cache_path else self.endpoint)
+            if payload is not None:
+                # Legacy responses remain usable for the identical query. Only
+                # that known query can establish their coverage, never the ways.
+                if not os.path.exists(used_cache_path + '.coverage.json'):
+                    self._write_coverage(used_cache_path, bbox, query, cache_endpoint)
+            else:
+                cached = self._covering_cache(cache_path, bbox)
+                if cached:
+                    payload, used_cache_path, cache_endpoint = cached
+                    covering = True
+                    age_hours = self._cache_age(used_cache_path)
+                    cache_notice = (f'Archivio OSM locale: copertura completa del buffer, '
+                                    f'dati di {age_hours:.1f} ore; ritaglio sull’area corrente.')
             from_cache = payload is not None
             archive_notice = None
             if payload is None:
@@ -149,29 +170,58 @@ class OsmTrailService:
                     remaining = max(1, math.ceil(failure[0] - time.monotonic()))
                     error += f" Nuovo tentativo per quest'area tra {remaining} s."
                 else:
-                    payload, error, endpoint_used = self._download(query)
+                    area_km2 = geom_m.boundingBox().area() / 1_000_000
+                    payload, error, endpoint_used = self._download_area(bbox, query, area_km2, feedback)
+                if feedback is not None and feedback.isCanceled():
+                    return self._failure('Download sentieri annullato dall’utente.', started)
                 if error:
-                    # Only the identical query may recover an older complete
-                    # response. Never reset its age or cache a failed request.
+                    # Recover only complete, proven coverage. Never combine
+                    # partial areas, reset an archive's age or cache an error.
                     if not failure or time.monotonic() >= failure[0]:
                         self._recent_failures[cache_path] = (time.monotonic() + self.FAILURE_RETRY_SECONDS, error)
                         if len(self._recent_failures) > 128:
                             oldest = min(self._recent_failures, key=lambda key: self._recent_failures[key][0])
                             self._recent_failures.pop(oldest, None)
                     payload = self._read_cache(cache_path, allow_expired=True)
+                    if payload is None and legacy_path is not None:
+                        payload = self._read_cache(legacy_path, allow_expired=True)
+                        if payload is not None:
+                            used_cache_path = legacy_path
+                            cache_endpoint = self._archive_endpoint(legacy_path, LEGACY_UNKNOWN_ENDPOINT)
+                    if payload is None:
+                        cached = self._covering_cache(cache_path, bbox, allow_expired=True)
+                        if cached:
+                            payload, used_cache_path, cache_endpoint = cached
+                            covering = True
                     if payload is None:
                         return self._failure(error, started, bbox=bbox)
+                    if not covering and not os.path.exists(used_cache_path + '.coverage.json'):
+                        self._write_coverage(used_cache_path, bbox, query, cache_endpoint)
                     from_cache = True
-                    age_hours = max(0.0, (time.time() - os.path.getmtime(cache_path)) / 3600.0)
+                    age_hours = self._cache_age(used_cache_path)
                     archive_notice = (f"Overpass non disponibile: usato archivio locale di {age_hours / 24:.1f} giorni "
-                                      f"per la stessa area, non aggiornato. {error}")
+                                      f"con copertura completa del buffer, non aggiornato. {error}")
                 else:
                     self._recent_failures.pop(cache_path, None)
                     self.endpoint = endpoint_used or self.endpoint
-                    self._write_cache(cache_path, payload)
+                    if self._write_cache(cache_path, payload):
+                        self._write_coverage(cache_path, bbox, query, self.endpoint)
 
             # Every response, including an archived one, is clipped again.
             layer, count, warning = self._parse_to_layer(payload, clip_geometry)
+            if layer is not None:
+                layer.setCustomProperty('geolichen/osm_endpoint', cache_endpoint if from_cache else self.endpoint)
+                layer.setCustomProperty('geolichen/osm_data_timestamp', str((payload.get('osm3s') or {}).get('timestamp_osm_base', '')))
+            if count == 0 and region_name(self.endpoint):
+                warning = ' '.join(text for text in (warning,
+                    'Risposta OSM senza percorsi nel buffer: verifica anche la regione Dresel selezionata ('
+                    + region_name(self.endpoint) + '). Un risultato vuoto non prova l’assenza di sentieri.') if text)
+            if cache_notice:
+                warning = ' '.join(text for text in (cache_notice, warning) if text)
+            if from_cache and layer is not None:
+                layer.setCustomProperty('geolichen/osm_cache_age_hours', self._cache_age(used_cache_path))
+                layer.setCustomProperty('geolichen/osm_cache_covering_area', covering)
+                layer.setCustomProperty('geolichen/osm_cache_endpoint', cache_endpoint)
             if archive_notice:
                 warning = " ".join(text for text in (archive_notice, warning) if text)
                 if layer is not None:
@@ -185,7 +235,7 @@ class OsmTrailService:
                     success=False,
                     layer=None,
                     feature_count=0,
-                    endpoint=self.endpoint,
+                    endpoint=cache_endpoint if from_cache else self.endpoint,
                     query_bbox=bbox,
                     elapsed_ms=elapsed_ms,
                     from_cache=from_cache,
@@ -196,7 +246,7 @@ class OsmTrailService:
                 success=True,
                 layer=layer,
                 feature_count=count,
-                endpoint=self.endpoint,
+                endpoint=cache_endpoint if from_cache else self.endpoint,
                 query_bbox=bbox,
                 elapsed_ms=elapsed_ms,
                 from_cache=from_cache,
@@ -219,9 +269,37 @@ class OsmTrailService:
             "out tags geom;"
         )
 
-    def _download(self, query):
+    def _download(self, query, feedback=None):
         return download_overpass(query, self.endpoints, self.timeout_s,
-                                 wait_timeout_s=self.wait_timeout_s)
+                                 wait_timeout_s=self.wait_timeout_s, feedback=feedback)
+
+    def _download_area(self, bbox, query, area_km2, feedback):
+        if area_km2 <= self.DRESEL_SPLIT_KM2 or not region_name(self.endpoint):
+            return self._download(query, feedback=feedback) if feedback is not None else self._download(query)
+        south, west, north, east = bbox
+        mid_lat, mid_lon = (south + north) / 2, (west + east) / 2
+        tiles = ((south, west, mid_lat, mid_lon), (south, mid_lon, mid_lat, east),
+                 (mid_lat, west, north, mid_lon), (mid_lat, mid_lon, north, east))
+        combined = None
+        seen = set()
+        for index, tile in enumerate(tiles, 1):
+            if feedback is not None and feedback.isCanceled():
+                return None, 'Download dei sentieri annullato.', self.endpoint
+            tile_query = self.build_query(tile)
+            payload, error, endpoint = (self._download(tile_query, feedback=feedback) if feedback is not None
+                                        else self._download(tile_query))
+            if error or payload is None:
+                return None, f'Sottoarea {index}/4: {error or "risposta assente"}', endpoint
+            if combined is None:
+                combined = dict(payload, elements=[])
+            for element in payload['elements']:
+                key = (element.get('type'), element.get('id'))
+                if key[1] is not None:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                combined['elements'].append(element)
+        return combined, None, endpoint
 
     def _parse_to_layer(self, payload, clip_geometry=None):
         if not isinstance(payload, dict):
@@ -229,6 +307,13 @@ class OsmTrailService:
         elements = payload.get("elements") or []
         layer = QgsVectorLayer("LineString?crs=EPSG:4326", "GeoLichen – Sentieri OSM nel buffer", "memory")
         layer.setCustomProperty('geolichen/temporary_osm_trails', True)
+        metadata = layer.metadata()
+        metadata.setRights(['© OpenStreetMap contributors'])
+        metadata.setLicenses(['ODbL 1.0 — https://opendatacommons.org/licenses/odbl/1-0/'])
+        metadata.setAbstract('Dati OpenStreetMap. Fonte e licenza: https://www.openstreetmap.org/copyright. '
+                             'Accesso tramite Overpass; il servizio non certifica la percorribilità.')
+        layer.setMetadata(metadata)
+        layer.setCustomProperty('geolichen/attribution', '© OpenStreetMap contributors — ODbL 1.0')
         if not layer.isValid():
             return None, 0, "Impossibile creare il layer temporaneo OSM"
 
@@ -351,7 +436,7 @@ class OsmTrailService:
         layer.triggerRepaint()
 
     @staticmethod
-    def layer_summary(layer):
+    def layer_summary(layer, *, scope='nel buffer'):
         """Count clipped segments, not distinct OSM ways or verified routes."""
         counts = {"walking": 0, "track": 0, "road": 0}
         if layer is None or "highway" not in layer.fields().names():
@@ -364,7 +449,7 @@ class OsmTrailService:
                 counts["track"] += 1
             elif value in ("service", "living_street"):
                 counts["road"] += 1
-        summary = (f"OSM nel buffer — percorsi pedonali/equestri: {counts['walking']}; "
+        summary = (f"OSM {scope} — percorsi pedonali/equestri: {counts['walking']}; "
                    f"piste: {counts['track']}; strade di accesso: {counts['road']} (segmenti).")
         if not counts["walking"]:
             summary += " Nessun sentiero pedonale restituito da OSM nell’area."
@@ -414,7 +499,7 @@ class OsmTrailService:
         base = os.path.join(QgsApplication.qgisSettingsDirPath(), "geolichen_cache", "osm_trails")
         os.makedirs(base, exist_ok=True)
         rounded = tuple(round(float(v), 5) for v in bbox)
-        key = hashlib.sha256((self.CACHE_VERSION + repr(rounded) + query).encode("utf-8")).hexdigest()
+        key = hashlib.sha256((self.CACHE_VERSION + self.endpoint + repr(rounded) + query).encode("utf-8")).hexdigest()
         return os.path.join(base, key + ".json")
 
     def _read_cache(self, path, allow_expired=False):
@@ -427,7 +512,8 @@ class OsmTrailService:
                 return None
             with open(path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
-            if not isinstance(payload, dict) or not isinstance(payload.get("elements"), list) or payload.get("remark"):
+            if (not isinstance(payload, dict) or not isinstance(payload.get("elements"), list)
+                    or payload.get("remark") or payload.get("error")):
                 return None
             return payload
         except Exception:
@@ -440,8 +526,101 @@ class OsmTrailService:
             with open(tmp, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False)
             os.replace(tmp, path)
+            return True
         except Exception:
+            return False
+
+    @staticmethod
+    def _cache_age(path):
+        return max(0.0, (time.time() - os.path.getmtime(path)) / 3600.0)
+
+    @staticmethod
+    def _archive_endpoint(path, default):
+        try:
+            sidecar = Path(path + '.coverage.json')
+            if sidecar.stat().st_size <= 8192:
+                endpoint = json.loads(sidecar.read_text(encoding='utf-8')).get('endpoint')
+                if endpoint in LEGACY_GLOBAL_ENDPOINTS:
+                    return endpoint
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
+        return default
+
+    def _write_coverage(self, path, bbox, query, endpoint):
+        """Bind coverage to the exact query and on-disk complete response.
+
+        Sidecars contain no referenced path; a payload is always the adjacent
+        hash-named JSON. Preserve its modification time on every cache hit.
+        """
+        try:
+            data = Path(path).read_bytes()
+            metadata = {
+                'version': self.CACHE_VERSION,
+                'bbox': [float(f'{value:.7f}') for value in bbox],
+                'highways': list(self.HIGHWAY_VALUES),
+                'query_sha256': hashlib.sha256(query.encode('utf-8')).hexdigest(),
+                'payload_sha256': hashlib.sha256(data).hexdigest(),
+                'endpoint': endpoint,
+                'acquired_at': os.path.getmtime(path),
+            }
+            self._write_cache(path + '.coverage.json', metadata)
+        except (OSError, ValueError, TypeError):
+            # A failed sidecar must never invalidate an existing exact cache.
+            return
+
+    def _covering_cache(self, exact_path, bbox, allow_expired=False):
+        """Find one full response; never infer coverage from feature extents."""
+        if self.cache_ttl_hours <= 0:
+            return None
+        candidates = []
+        max_age = self.ARCHIVE_MAX_AGE_HOURS if allow_expired else self.cache_ttl_hours
+        try:
+            sidecars = Path(exact_path).parent.glob('*.coverage.json')
+            for sidecar in sidecars:
+                if not re.fullmatch(r'[0-9a-f]{64}\.json\.coverage\.json', sidecar.name):
+                    continue
+                path = str(sidecar)[:-len('.coverage.json')]
+                if path == exact_path or sidecar.is_symlink() or Path(path).is_symlink():
+                    continue
+                try:
+                    # Metadata is tiny; do not load an oversized or unrelated file.
+                    if sidecar.stat().st_size > 8192:
+                        continue
+                    metadata = json.loads(sidecar.read_text(encoding='utf-8'))
+                    coverage = metadata['bbox']
+                    acquired = float(metadata['acquired_at'])
+                    age = max(self._cache_age(path), (time.time() - acquired) / 3600)
+                    if (metadata.get('version') != self.CACHE_VERSION
+                            or metadata.get('highways') != list(self.HIGHWAY_VALUES)
+                            or metadata.get('endpoint') not in self.endpoints + LEGACY_GLOBAL_ENDPOINTS + (LEGACY_UNKNOWN_ENDPOINT,)
+                            or not re.fullmatch(r'[0-9a-f]{64}', str(metadata.get('payload_sha256', '')))
+                            or len(coverage) != 4 or not self._bbox_plausible(coverage)
+                            or not math.isfinite(acquired) or not 0 <= acquired <= time.time()
+                            or not math.isfinite(age) or not 0 <= age <= max_age):
+                        continue
+                    expected_query = hashlib.sha256(self.build_query(coverage).encode('utf-8')).hexdigest()
+                    if metadata.get('query_sha256') != expected_query:
+                        continue
+                    south, west, north, east = coverage
+                    if not (south <= bbox[0] and west <= bbox[1]
+                            and north >= bbox[2] and east >= bbox[3]):
+                        continue
+                    candidates.append((age, (north - south) * (east - west), path, metadata))
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            # Prefer the most recent complete acquisition, then the smaller area.
+            for _, _, path, metadata in sorted(candidates, key=lambda item: item[:3]):
+                try:
+                    if hashlib.sha256(Path(path).read_bytes()).hexdigest() != metadata['payload_sha256']:
+                        continue
+                    payload = self._read_cache(path, allow_expired=allow_expired)
+                    if payload is not None:
+                        return payload, path, metadata['endpoint']
+                except OSError:
+                    continue
+        except OSError:
+            return None
+        return None
 
     def _failure(self, message, started, bbox=None):
         return OsmTrailResult(

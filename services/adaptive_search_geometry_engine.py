@@ -1,14 +1,8 @@
 """Operative selector for adaptive SearchGeometry dimensions.
 
-GeoLichen 15.4.0 introduces one orchestration layer for the metric values used
-by point buffers, line corridors and polygon margins.  Geometry construction
-remains in :mod:`initial_boundary_service`; this engine only selects dimensions
-and explains the choice.
-
-The first release is deliberately conservative: it preserves the semantic
-values centralised in phases 15.3.1--15.3.3, including the existing explicit
-provider-accuracy rule for geocoder point fallbacks.  Later 15.4.x releases can
-add new evidence without spreading dimensional rules across geometry builders.
+This engine selects dimensions for circles, line corridors and polygon margins
+from the semantic rules and available evidence. Geometry construction remains
+in :mod:`initial_boundary_service`.
 """
 from __future__ import annotations
 
@@ -64,6 +58,7 @@ class AdaptiveSearchGeometryEngine:
         decision,
         source_kind="unknown",
         source_accuracy_m=None,
+        source_extent_radius_m=None,
     ) -> AdaptiveGeometryResult:
         canonical, strategy = self.strategy_service.strategy_for(feature_type)
         decision_text = str(decision or "UNCLASSIFIED").strip().upper()
@@ -72,7 +67,6 @@ class AdaptiveSearchGeometryEngine:
             f"semantic_type={canonical}",
             f"decision={decision_text}",
             f"source_kind={source_text}",
-            "conservative_15_4_0_rules",
         ]
 
         _, base_point = self.strategy_service.radius_for(canonical)
@@ -103,6 +97,7 @@ class AdaptiveSearchGeometryEngine:
                 self.strategy_service.adaptive_point_radius_for(
                     canonical,
                     source_accuracy_m=source_accuracy_m,
+                    source_extent_radius_m=source_extent_radius_m,
                     source_kind=source_text,
                 )
             )

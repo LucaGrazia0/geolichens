@@ -1,4 +1,6 @@
 from contextlib import nullcontext
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import re
 import math
@@ -6,11 +8,17 @@ import json
 from ..core.qgis_compat import FieldType, GeometryType, LayerType, RASTER_IDENTIFY_VALUE
 from qgis.PyQt.QtCore import QSettings, pyqtSignal, Qt, QEventLoop, QTimer
 from qgis.PyQt.QtGui import QColor
-from qgis.PyQt.QtWidgets import QMessageBox, QDialog
+from qgis.PyQt.QtWidgets import (
+    QMessageBox, QDialog, QFileDialog, QProgressDialog, QPlainTextEdit,
+    QDialogButtonBox, QVBoxLayout, QApplication, QInputDialog, QLabel,
+    QAbstractItemView, QTableWidget, QTableWidgetItem,
+)
 from qgis.PyQt import sip
 from qgis.core import (
+    QgsVariantUtils,
     NULL,
     QgsProject,
+    QgsCsException,
     QgsWkbTypes,
     QgsGeometry,
     QgsCoordinateReferenceSystem,
@@ -21,12 +29,15 @@ from qgis.core import (
     QgsFeature,
     QgsMarkerSymbol,
     QgsSpatialIndex,
+    QgsRasterLayer,
+    QgsProviderRegistry,
 )
 from qgis.gui import QgsRubberBand, QgsMapToolEmitPoint, QgsVertexMarker
 
 from ..gui.field_mapping_dialog import FieldMappingDialog
 from ..models.input_mapping_model import InputMappingModel
 from ..services.field_mapper_service import FieldMapperService
+from ..services.environment_field_mapper_service import EnvironmentFieldMapperService
 from ..services.diagnostics_service import log as log_diagnostic
 from ..gui.candidate_selector_dialog import CandidateSelectorDialog
 from ..gui.confirm_point_dialog import ConfirmPointDialog
@@ -51,6 +62,16 @@ from ..services.ecology_engine import EcologyEngine
 from ..services.ecological_layer_decision_service import EcologicalLayerDecisionService
 from ..services.habitat_suitability_service import HabitatSuitabilityService
 from ..services.osm_trail_service import OsmTrailService
+from ..services.overpass_provider import DRESEL_REGIONS, DEFAULT_ENDPOINT
+from ..services.tinitaly_dem_service import TinitalyDemService
+from ..services.fitoclimate_service import FitoclimateService
+from ..services.geolithology_service import GeolithologyService
+from ..services.national_archive_service import NationalArchiveService
+from ..services.area_data_service import AreaDataService
+from ..services.osm_trail_service import OsmTrailResult
+from ..services.cache_cleanup_service import CacheCleanupService
+from ..gui.cache_cleanup_dialog import CacheCleanupDialog, format_bytes
+from ..gui.dem_area_map_tool import DemAreaMapTool
 from ..services.context_engine import ContextEngine
 from ..services.search_area_service import SearchAreaService
 from ..services.explainability_service import ExplainabilityService
@@ -97,6 +118,8 @@ class PluginController:
         self._requested_input_layer_id = None
         self._explicit_record_choice = False
         self.mapping = None
+        self.environment_field_mapper = EnvironmentFieldMapperService()
+        self._environment_field_bindings = {}
         self.current_feature = None
         # FASE 1 GBIF: geometrie mantenute separate.
         # original_locality_extent = interpretazione documentale iniziale
@@ -171,16 +194,45 @@ class PluginController:
         self._candidate_preview_timer.timeout.connect(self._finish_candidate_preview)
         self._candidate_dialog_busy = False
         self._ecological_choice_running = False
+        self._automatic_point_running = False
         self._candidate_dialog = None
+        self._analysis_after_candidate = None
         self.confirm_snap_marker = None
         self.confirmed_point_marker = None
         self.confirmed_results_layer_id = None
         self.confirmed_uncertainty_band = None
+        self.area_data_service = AreaDataService()
+        self._preparing_online_area = False
+        self._preparing_buffer_trails = False
+        self._batch_dialog = None
+        self._batch_dialog_active = False
+        self._batch_message = ""
+        self._buffer_trails_key = None
+        self._buffer_trails_result = None
+        self._online_area_download_errors = {}
+        self._online_area_tool = None
+        self.fitoclimate_service = FitoclimateService()
+        self.geolithology_service = GeolithologyService()
+        self._fitoclimate_layer = None
+        self._fitoclimate_area_tool = None
+        self._fitoclimate_download_busy = False
+        self._fitoclimate_download_cancelled = False
+        self.tinitaly_dem_service = TinitalyDemService()
+        self._tinitaly_layer = None
+        self._dem_area_tool = None
+        self._dem_download_busy = False
+        self._dem_download_cancelled = False
         self.manual_point_feature = None
         self.candidate_preview_band = None
         self.candidate_preview_center_band = None
 
         self.geocoding_service = GeocodingService()
+        saved_endpoint = QSettings().value('geolichen/photon_endpoint', '')
+        if saved_endpoint:
+            try:
+                self.geocoding_service.set_endpoint(saved_endpoint)
+            except ValueError:
+                pass  # Keep the default for invalid settings from previous versions.
         self.initial_boundary_service = InitialBoundaryService()
         self.semantic_search_buffer_service = SemanticSearchBufferService()
         self.locality_parser_service = LocalityParserService()
@@ -221,12 +273,34 @@ class PluginController:
         self._iface_layer_changed_connected = False
         self._project.layersAdded.connect(self._project_layers_added_slot)
         self._project.layersRemoved.connect(self._project_layers_removed_slot)
+        self._project.readProject.connect(self._project_layers_added_slot)
+        self._project.readProject.connect(self._load_dem_settings)
+        self._project.readProject.connect(self._load_search_area_settings)
+        self._project.cleared.connect(self._load_search_area_settings)
         self.iface.currentLayerChanged.connect(self.on_layer_changed)
         self._iface_layer_changed_connected = True
         self._refresh_layers()
         self.on_layer_changed(self.iface.activeLayer())
+        self._load_dem_settings()
 
     def cleanup(self):
+        if self._batch_dialog is not None and not sip.isdeleted(self._batch_dialog):
+            self._batch_dialog.stop_requested = True
+            self._batch_dialog.review_timer.stop()
+            self._batch_dialog.deleteLater()
+        self._analysis_after_candidate = None
+        feedback = getattr(self, '_online_area_feedback', None)
+        if feedback is not None:
+            feedback.cancel()
+        self._stop_online_area_capture()
+        self._cache_cleanup_cancelled = True
+        cache_dialog = getattr(self, '_cache_cleanup_dialog', None)
+        if cache_dialog is not None and not sip.isdeleted(cache_dialog):
+            cache_dialog.reject()
+        self._fitoclimate_download_cancelled = True
+        self._stop_fitoclimate_area_capture()
+        self._dem_download_cancelled = True
+        self._stop_dem_area_capture()
         self.stop_confirm_point_capture()
         if self._candidate_dialog is not None and not sip.isdeleted(self._candidate_dialog):
             self._candidate_dialog.reject()
@@ -246,8 +320,13 @@ class PluginController:
             pass
         try:
             self._project.layersRemoved.disconnect(self._project_layers_removed_slot)
+            self._project.readProject.disconnect(self._project_layers_added_slot)
+            self._project.readProject.disconnect(self._load_dem_settings)
+            self._project.readProject.disconnect(self._load_search_area_settings)
+            self._project.cleared.disconnect(self._load_search_area_settings)
         except Exception:
             pass
+        self._clear_osm_trails()
         try:
             if self._layer_supports_fields(self._selection_layer):
                 self._selection_layer.selectionChanged.disconnect(self._on_selection_changed)
@@ -271,8 +350,39 @@ class PluginController:
 
     def _on_project_layers_changed(self, *args):
         self._refresh_layers()
+        self._update_online_area_info()
 
     def _connect_signals(self):
+        self.dock.btnDefineOnlineArea.clicked.connect(self._start_online_area_capture)
+        self.dock.btnDrawSearchBox.clicked.connect(lambda: self._start_online_area_capture(for_search=True))
+        self.dock.btnUseOnlineAreaLayer.clicked.connect(self._use_online_area_layer)
+        self.dock.btnPrintDownloadError.clicked.connect(self._print_download_errors)
+        self.dock.cmbSearchBoundaryLayer.currentIndexChanged.connect(
+            lambda: QgsProject.instance().writeEntry('GeoLichen', 'search_boundary_layer',
+                                                      self.dock.cmbSearchBoundaryLayer.currentData() or ''))
+        self.dock.cmbOnlineAreaLayer.currentIndexChanged.connect(
+            lambda: QgsProject.instance().writeEntry('GeoLichen', 'online_boundary_layer',
+                                                      self.dock.cmbOnlineAreaLayer.currentData() or ''))
+        self.dock.btnDownloadOnlineArea.clicked.connect(self._download_online_area)
+        self.dock.btnOpenEnvironmentalArchive.clicked.connect(self._choose_environment_archive)
+        self.dock.btnOpenNationalArchive.clicked.connect(self._prepare_national_environment_archive)
+        self.dock.btnOpenGeolithology.clicked.connect(self._choose_existing_geolithology)
+        self.dock.chkMaseOffline.toggled.connect(self._mase_offline_changed)
+        for checkbox in self.dock.onlineAreaDownloads.values():
+            checkbox.toggled.connect(self._update_online_area_info)
+        self.dock.chkAreaTrails.toggled.connect(
+            lambda enabled: QSettings().setValue('geolichen/download_dresel_trails', enabled))
+        self.dock.chkUseOsmTrails.toggled.connect(self._osm_trail_mode_changed)
+        self.dock.cmbOsmTrailMode.currentIndexChanged.connect(self._osm_trail_mode_changed)
+        self.dock.btnRetryBufferTrails.clicked.connect(self._retry_buffer_trails)
+        self.dock.chkShowOsmTrails.toggled.connect(self._update_osm_visibility)
+        self.dock.btnClearDownloadCache.clicked.connect(self._open_cache_cleanup)
+        self.dock.cmbFitoclimateMode.currentIndexChanged.connect(self._fitoclimate_mode_changed)
+        self.dock.cmbFitoclimateLayer.currentIndexChanged.connect(self._fitoclimate_layer_changed)
+        self.dock.btnDownloadFitoclimateArea.clicked.connect(self._choose_existing_fitoclimate_area)
+        self.dock.cmbOsmRegion.currentIndexChanged.connect(self._osm_region_changed)
+        self.dock.cmbDemMode.currentIndexChanged.connect(self._dem_mode_changed)
+        self.dock.btnDownloadDemArea.clicked.connect(self._choose_existing_dem_area)
         self.dock.cmbMunicipalityBoundaryLayer.currentIndexChanged.connect(self._update_municipality_boundary_fields)
         self.dock.cmbMunicipalityBoundaryField.currentTextChanged.connect(self._save_municipality_boundary_settings)
         self.dock.chkUseLocalityArchive.toggled.connect(
@@ -280,6 +390,11 @@ class PluginController:
         self.dock.btnLocalityArchive.clicked.connect(self._open_locality_archive)
         self.dock.cmbRecordLayer.currentIndexChanged.connect(self._on_record_layer_chosen)
         self.dock.btnConfigureFields.clicked.connect(self.configure_fields)
+        self.dock.btnPrepareSpecimens.clicked.connect(self._prepare_specimen_table)
+        self.dock.btnRunSpecimenBatch.clicked.connect(self._open_specimen_batch)
+        self.dock.cmbDeadwoodLayer.currentIndexChanged.connect(
+            lambda: QgsProject.instance().writeEntry('GeoLichen', 'deadwood_layer',
+                                                      self.dock.cmbDeadwoodLayer.currentData() or ''))
         self.dock.btnAnalyze.clicked.connect(self.analyze_selected_record)
         self.dock.btnUseLocalityCentroid.clicked.connect(self.finish_with_locality_centroid)
         self.dock.btnItalic.clicked.connect(self.run_italic_lookup)
@@ -295,19 +410,11 @@ class PluginController:
         if hasattr(self.dock, 'btnHabitatSuitability'):
             self.dock.btnHabitatSuitability.clicked.connect(self.start_ecological_point_selection)
         self.dock.btnAutomaticPoint.clicked.connect(self.find_and_save_automatic_point)
-        self.dock.cmbGeologyLayer.currentTextChanged.connect(
-            lambda _: self._update_fields_for_layer(self.dock.cmbGeologyLayer, self.dock.cmbGeologyField)
-        )
-        self.dock.cmbSoilLayer.currentTextChanged.connect(
-            lambda _: self._update_fields_for_layer(self.dock.cmbSoilLayer, self.dock.cmbSoilField)
-        )
-        self.dock.cmbTreesLayer.currentTextChanged.connect(
-            lambda _: self._update_fields_for_layer(self.dock.cmbTreesLayer, self.dock.cmbTreesField)
-        )
-        if hasattr(self.dock, 'cmbVegetationBeltLayer') and hasattr(self.dock, 'cmbVegetationBeltField'):
-            self.dock.cmbVegetationBeltLayer.currentTextChanged.connect(
-                lambda _: self._update_fields_for_layer(self.dock.cmbVegetationBeltLayer, self.dock.cmbVegetationBeltField)
-            )
+        for role, (layer_combo, field_combo) in self._environment_specs().items():
+            layer_combo.currentIndexChanged.connect(
+                lambda _, key=role: self._environment_layer_changed(key))
+            field_combo.currentTextChanged.connect(
+                lambda value, key=role: self._environment_field_chosen(key, value))
 
         if hasattr(self.dock, 'cmbSearchArea'):
             self.dock.cmbSearchArea.currentTextChanged.connect(lambda _: self._on_search_area_changed())
@@ -326,6 +433,10 @@ class PluginController:
         try:
             s = self._settings()
             area = s.value("search_area/name", SearchAreaService.DEFAULT_AREA)
+            if area == SearchAreaService.POLYGON_AREA_NAME:
+                area = SearchAreaService.DEFAULT_AREA
+            if QgsProject.instance().readBoolEntry('GeoLichen', 'search_polygon_mode', False)[0]:
+                area = SearchAreaService.POLYGON_AREA_NAME
             custom_bbox = s.value("search_area/custom_bbox", "")
             limit = str(s.value("search_area/limit", "true")).lower() not in ["false", "0", "no"]
             auto_expand = str(s.value("search_area/auto_expand", "true")).lower() not in ["false", "0", "no"]
@@ -341,7 +452,8 @@ class PluginController:
             bbox = self.dock.txtBbox.text().strip() if hasattr(self.dock, "txtBbox") else ""
             limit = self.dock.chkLimitSearchArea.isChecked() if hasattr(self.dock, "chkLimitSearchArea") else True
             auto_expand = self.dock.chkAutoExpandSearchArea.isChecked() if hasattr(self.dock, "chkAutoExpandSearchArea") else True
-            s.setValue("search_area/name", area)
+            if area != SearchAreaService.POLYGON_AREA_NAME:
+                s.setValue("search_area/name", area)
             s.setValue("search_area/custom_bbox", bbox)
             s.setValue("search_area/limit", bool(limit))
             s.setValue("search_area/auto_expand", bool(auto_expand))
@@ -352,17 +464,34 @@ class PluginController:
         try:
             if hasattr(self.dock, "update_search_area_bbox"):
                 self.dock.update_search_area_bbox()
+            polygon = self.dock.cmbSearchArea.currentText() == SearchAreaService.POLYGON_AREA_NAME
+            QgsProject.instance().writeEntry('GeoLichen', 'search_polygon_mode', polygon)
             self._save_search_area_settings()
         except Exception:
             pass
 
-    def _current_search_area_bbox(self):
-        try:
-            area = self.dock.cmbSearchArea.currentText() if hasattr(self.dock, "cmbSearchArea") else SearchAreaService.DEFAULT_AREA
-            custom = self.dock.txtBbox.text().strip() if hasattr(self.dock, "txtBbox") else None
-            return SearchAreaService.bbox_for(area, custom_bbox=custom)
-        except Exception:
-            return SearchAreaService.bbox_for(SearchAreaService.DEFAULT_AREA)
+    def _configure_locality_search(self):
+        area = self.dock.cmbSearchArea.currentText()
+        service = self.geocoding_service
+        service.search_polygon = None
+        service.auto_expand = self.dock.chkAutoExpandSearchArea.isChecked()
+        if area == SearchAreaService.POLYGON_AREA_NAME:
+            project = QgsProject.instance()
+            layer = project.mapLayer(self.dock.cmbSearchBoundaryLayer.currentData() or '')
+            geometry = self.area_data_service.polygon_from_layer(layer)
+            geometry.transform(QgsCoordinateTransform(layer.crs(), QgsCoordinateReferenceSystem('EPSG:4326'), project))
+            extent = geometry.boundingBox()
+            service.set_bbox((extent.xMinimum(), extent.yMinimum(), extent.xMaximum(), extent.yMaximum()))
+            service.search_polygon = geometry
+            service.auto_expand = False
+        elif self.dock.chkLimitSearchArea.isChecked():
+            bbox = SearchAreaService.bbox_for(area, self.dock.txtBbox.text().strip())
+            if bbox is None:
+                raise ValueError('Disegna un rettangolo di ricerca o indica quattro coordinate WGS84 valide.')
+            service.set_bbox(bbox)
+        else:
+            service.set_bbox(None)
+        self._save_search_area_settings()
 
 
 
@@ -541,6 +670,12 @@ class PluginController:
         # Phase 15.1: preserve the existing sequence while reading it from
         # the centralized semantic strategy registry.
         _, radii = self.semantic_search_buffer_service.altitude_expansion_radii_for("mountain")
+        if self.current_resolved_locality is not None:
+            plan = self.current_resolved_locality.search_geometry.metadata.get("adaptive_buffer_plan") or {}
+            initial_radius = plan.get("selected_radius_m") or 0
+            radii = tuple(radius for radius in radii if radius > initial_radius)
+        if not radii:
+            return boundary
         expanded = boundary
         for radius in radii:
             try:
@@ -593,6 +728,9 @@ class PluginController:
     def _warn(self, msg):
         log_diagnostic("Operazione", msg)
         self.dock.set_status(msg)
+        if self._batch_dialog_active:
+            self._batch_message = msg
+            return
         QMessageBox.warning(self.iface.mainWindow(), 'GeoLichen', msg)
 
 
@@ -606,19 +744,6 @@ class PluginController:
                 return layer.__class__.__name__ == "QgsVectorTileLayer" and layer.isValid()
             except Exception:
                 return False
-
-    def _accessibility_layer_items(self):
-        """Only line-vector layers can provide usable road/trail distances."""
-        items = []
-        for layer in QgsProject.instance().mapLayers().values():
-            try:
-                if (self._layer_supports_fields(layer)
-                        and layer.geometryType() == GeometryType.Line):
-                    items.append(layer.name())
-            except Exception:
-                continue
-        return sorted(items)
-
 
     def _layer_is_raster(self, layer):
         if layer is None:
@@ -800,6 +925,225 @@ class PluginController:
             detail = f'{count} righe selezionate — analisi: una riga; Copia su altri record: selezione multipla'
         self.dock.set_status(f'Tabella: {layer.name()} • {detail}')
 
+    def _prepare_specimen_table(self):
+        from ..services.specimen_table_service import TEMPLATE_INPUT_FIELDS, SpecimenTableService
+        parent = self.iface.mainWindow()
+        sources = [layer for layer in QgsProject.instance().mapLayers().values()
+                   if self._usable_record_source(layer)]
+        labels = [f'{layer.name()} [{index + 1}]' for index, layer in enumerate(sources)]
+        choice, accepted = QInputDialog.getItem(parent, 'Prepara tabella campioni', 'Sorgente',
+                                               ['Apri Excel, CSV o GeoPackage…', *labels], 0, False)
+        if not accepted:
+            return
+        if choice in labels:
+            source = sources[labels.index(choice)]
+        else:
+            filename, _ = QFileDialog.getOpenFileName(
+                parent, 'Apri trascrizioni', '', 'Tabelle (*.xlsx *.ods *.csv *.tsv *.gpkg)')
+            if not filename:
+                return
+            details = [item for item in QgsProviderRegistry.instance().querySublayers(filename)
+                       if item.providerKey() == 'ogr']
+            if len(details) > 1:
+                names = [f'{item.name()} [{index + 1}]' for index, item in enumerate(details)]
+                name, ok = QInputDialog.getItem(parent, 'Apri trascrizioni', 'Foglio o tabella', names, 0, False)
+                if not ok:
+                    return
+                details = [details[names.index(name)]]
+            source = QgsVectorLayer(details[0].uri() if details else filename, Path(filename).stem, 'ogr')
+        if not source.isValid() or not source.fields().names():
+            self._warn('Impossibile leggere i campi della tabella.')
+            return
+
+        mapping_dialog = FieldMappingDialog(source.fields().names(), parent, prepare=True)
+        if mapping_dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        mapping = mapping_dialog.get_mapping()
+        label = mapping_dialog.label_combo.currentData()
+        service = SpecimenTableService()
+        try:
+            rows = [row for index, feature in enumerate(source.getFeatures(), 1)
+                    if (row := service.prepare_row(feature, mapping, label, index)) is not None]
+            if not rows:
+                raise ValueError('La sorgente non contiene righe.')
+            if not self._preview_specimen_rows(rows, service):
+                return
+            path, _ = QFileDialog.getSaveFileName(parent, 'Salva nuova tabella GeoPackage',
+                                                  'campioni-geolichen.gpkg', 'GeoPackage (*.gpkg)')
+            if not path:
+                return
+            target = Path(path)
+            if target.suffix.casefold() != '.gpkg':
+                target = target.with_suffix('.gpkg')
+            layer = service.write(rows, target)
+            layer.setCustomProperty('geolichen/input_mapping', json.dumps(TEMPLATE_INPUT_FIELDS))
+            QgsProject.instance().addMapLayer(layer)
+            self._refresh_record_layers()
+            self.dock.cmbRecordLayer.setCurrentIndex(self.dock.cmbRecordLayer.findData(layer.id()))
+            self.dock.set_status(f'Tabella di lavoro pronta · {len(rows)} campioni · {target.name}')
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._warn(f'Preparazione tabella non completata: {exc}')
+
+    def _preview_specimen_rows(self, rows, service):
+        from ..services.specimen_table_service import REVIEW, template_values
+        dialog = QDialog(self.iface.mainWindow())
+        dialog.setWindowTitle('Prepara tabella campioni · Anteprima')
+        dialog.resize(1050, 430)
+        layout = QVBoxLayout(dialog)
+        count = sum(row['gl_stato'] == REVIEW for row in rows)
+        sample = rows[:20]
+        summary = QLabel(f'{len(rows)} campioni · {len(rows) - count} in coda · {count} da verificare. '
+                         f'Anteprima di {len(sample)} righe.')
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        columns = (
+            ('Taxon', 170), ('Località', 245), ('Comune', 95), ('Area cartellino', 125),
+            ('Substrato', 105), ('Roccia', 120), ('Forofita (epifiti)', 125), ('Quota', 90), ('Note', 215),
+            ('Esito', 100), ('Motivo della revisione', 180),
+        )
+        sample = [{**template_values(row, service.substrates), 'Esito': row['gl_stato'],
+                   'Motivo della revisione': row['gl_import_note']} for row in sample]
+        preview = QTableWidget(len(sample), len(columns), dialog)
+        preview.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        preview.setHorizontalHeaderLabels([title for title, _ in columns])
+        for column, (key, width) in enumerate(columns):
+            preview.setColumnWidth(column, width)
+            for index, row in enumerate(sample):
+                value = str(row.get(key) or '')
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                preview.setItem(index, column, item)
+        layout.addWidget(preview)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Crea copia GeoPackage')
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return dialog.exec() == QDialog.DialogCode.Accepted
+
+    def _open_specimen_batch(self):
+        from ..gui.specimen_batch_dialog import SpecimenBatchDialog
+        from ..services.specimen_batch_service import is_work_table
+        current = self._batch_dialog
+        if current is not None and not sip.isdeleted(current) and current.isVisible():
+            current.raise_()
+            return
+        if self._automatic_point_running or self._ecological_choice_running:
+            self._warn('Concludi l’analisi della riga corrente prima di avviare la sequenza.')
+            return
+        layer = self._valid_input_or_active_layer()
+        if not is_work_table(layer):
+            self._warn('Scegli un GeoPackage creato con «Prepara tabella campioni».')
+            return
+        if current is not None and not sip.isdeleted(current):
+            if current.layer_id == layer.id():
+                current.show()
+                current.raise_()
+                return
+            current.deleteLater()
+        self._batch_dialog = SpecimenBatchDialog(self, layer, self.iface.mainWindow())
+        self._batch_dialog.show()
+
+    def _show_batch_candidate(self, values):
+        point = QgsPointXY(values['longitude'], values['latitude'])
+        self._show_confirmed_visuals(point, values.get('incertezza_gbif_m'))
+        self._zoom_to_geometry(self.search_extent)
+
+    def _show_manual_tools_for_batch(self):
+        self.dock.manualGeometrySection.setExpanded(True)
+        self.dock.set_status('Disegna l’area del campione sulla mappa. La sequenza calcolerà il punto più probabile.')
+
+    def _continue_batch_from_manual_geometry(self, feature):
+        batch = self._batch_dialog
+        if batch is None or sip.isdeleted(batch) or not batch.manual_requested:
+            return False
+        return batch.continue_with_manual_area(self._valid_input_or_active_layer(), feature)
+
+    def _batch_can_stop(self):
+        dialog = self._batch_dialog
+        return (dialog is not None and not sip.isdeleted(dialog)
+                and (self._batch_dialog_active or dialog.manual_requested))
+
+    def _batch_cancel_download(self):
+        if self._batch_can_stop():
+            self._batch_dialog._stop()
+
+    def _batch_checkpoint(self):
+        QApplication.processEvents()
+        dialog = self._batch_dialog
+        if (dialog is None or sip.isdeleted(dialog) or dialog.stop_requested
+                or self.dock is None or sip.isdeleted(self.dock)):
+            raise InterruptedError('Analisi in sequenza interrotta.')
+
+    def _run_specimen_batch_record(self, layer, feature_id, *, manual_area=False):
+        from ..services.specimen_batch_service import locality_preflight
+        from ..services.specimen_table_service import DONE, FAILED, MANUAL_REVIEW_DETAIL, REVIEW, stored_input_fields
+        mapping = stored_input_fields(layer)
+        feature = layer.getFeature(feature_id)
+        manual_pending = (not manual_area and feature['gl_dettaglio'] == MANUAL_REVIEW_DETAIL
+                          and self._batch_dialog.review_localities.isChecked())
+        if not manual_area and not manual_pending:
+            preflight = locality_preflight(self._get_attr(feature, mapping['locality']),
+                                           self._get_attr(feature, mapping['municipality']),
+                                           self._get_attr(feature, 'Area cartellino'))
+            if preflight:
+                return {'gl_stato': REVIEW, 'gl_dettaglio': preflight}
+        self._batch_dialog_active = True
+        self._batch_message = ''
+        dock = self.dock
+        enabled = dock.isEnabled()
+        dock.setEnabled(False)
+        geocoder = self.geocoding_service
+        cache_only = geocoder.cache_only
+        geocoder.cache_only = (urlsplit(geocoder.client.endpoint).hostname ==
+                               urlsplit(geocoder.client.DEFAULT_ENDPOINT).hostname)
+        try:
+            self._batch_checkpoint()
+            if manual_area:
+                if self._analysis_record_key != (layer.id(), feature_id) or not self._matches_analysis_record():
+                    raise InterruptedError('La riga selezionata è cambiata.')
+            else:
+                self._requested_input_layer_id = layer.id()
+                self._explicit_record_choice = True
+                layer.selectByIds([feature_id])
+                self._valid_input_or_active_layer()
+                self.mapping = InputMappingModel(**mapping)
+                if manual_pending:
+                    self._batch_dialog.request_manual()
+                    return {'gl_stato': REVIEW, 'gl_dettaglio': MANUAL_REVIEW_DETAIL}
+                if not self.analyze_selected_record():
+                    self._batch_checkpoint()
+                    detail = self._batch_message or dock.lblOperationalStatus.text()
+                    return {'gl_stato': REVIEW if self.current_geocoding_result is None else FAILED, 'gl_dettaglio': detail}
+            self._batch_checkpoint()
+            result = self.find_habitat_suitability_point()
+            self._batch_checkpoint()
+            if not result:
+                detail = self._batch_message or dock.lblOperationalStatus.text()
+                return {'gl_stato': REVIEW, 'gl_dettaglio': detail}
+            if self._analysis_record_key != (layer.id(), feature_id) or not self._matches_analysis_record():
+                raise InterruptedError('La riga selezionata è cambiata.')
+            candidates = result.get('display_features') or result['features']
+            selected = next(row for row in candidates if row.get('rank') == 1 and row.get('point') is not None)
+            values, uncertainty = self._candidate_confirmation_data(
+                layer, selected, candidates, 'batch_manual_area_rank_1' if manual_area else 'batch_automatic_rank_1')
+            self._batch_checkpoint()
+            notice = result.get('osm_trails_notice') or ''
+            if manual_area:
+                notice = f'Punto più probabile calcolato nell’area manuale. {notice}'.strip()
+            return {'gl_stato': DONE, 'gl_dettaglio': str(notice),
+                    'gl_localita_esito': self.current_locality_text if manual_area else
+                                        (self.current_geocoding_result.place_name or ''),
+                    'gl_gss': float(selected['score']), 'longitude': selected['point'].x(),
+                    'latitude': selected['point'].y(), 'quota_dem': values['dem'],
+                    'incertezza_gbif_m': uncertainty.get('coordinate_uncertainty_m'),
+                    'incertezza_modello_m': values['model_radius']}
+        finally:
+            geocoder.cache_only = cache_only
+            self._batch_dialog_active = False
+            if not sip.isdeleted(dock):
+                dock.setEnabled(enabled)
+
     def _ensure_input_mapping(self):
         layer = self._valid_input_or_active_layer()
         if self._mapping_matches_layer(self.mapping, layer):
@@ -935,20 +1279,28 @@ class PluginController:
             return
         self._refresh_record_layers()
         self._refresh_municipality_boundary_layers()
+        self._refresh_area_polygon_layers()
 
         vector_names = [
-            lyr.name()
+            (lyr.name(), lyr.id())
             for lyr in QgsProject.instance().mapLayers().values()
             if self._layer_supports_fields(lyr)
+            and not lyr.customProperty('geolichen/area_role', '')
+            and not lyr.customProperty('geolichen/online_area_outline', False)
+            and not lyr.customProperty('geolichen/osm_buffer', False)
         ]
         self.dock.populate_layer_combos(sorted(vector_names))
-        if hasattr(self.dock, "populate_accessibility_layer_list"):
-            self.dock.populate_accessibility_layer_list(self._accessibility_layer_items())
+        for role, (combo, _) in self._environment_specs().items():
+            selected, exists = QgsProject.instance().readEntry('GeoLichen', 'environment_layer/' + role, '')
+            if exists:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(max(0, combo.findData(selected)))
+                combo.blockSignals(False)
 
         raster_names = [
             lyr.name()
             for lyr in QgsProject.instance().mapLayers().values()
-            if self._layer_is_raster(lyr)
+            if self._layer_is_raster(lyr) and lyr.customProperty('geolichen/area_role', '') != 'dem'
         ]
         for layer in QgsProject.instance().mapLayers().values():
             if (self._layer_is_raster(layer)
@@ -975,8 +1327,6 @@ class PluginController:
         self._update_fields_for_layer(self.dock.cmbGeologyLayer, self.dock.cmbGeologyField)
         self._update_fields_for_layer(self.dock.cmbSoilLayer, self.dock.cmbSoilField)
         self._update_fields_for_layer(self.dock.cmbTreesLayer, self.dock.cmbTreesField)
-        if hasattr(self.dock, 'cmbVegetationBeltLayer') and hasattr(self.dock, 'cmbVegetationBeltField'):
-            self._update_fields_for_layer(self.dock.cmbVegetationBeltLayer, self.dock.cmbVegetationBeltField)
 
 
 
@@ -991,6 +1341,55 @@ class PluginController:
         combo.setCurrentIndex(max(0, combo.findData(selected)))
         combo.blockSignals(False)
         self._update_municipality_boundary_fields()
+
+    def _refresh_area_polygon_layers(self):
+        project = QgsProject.instance()
+        layers = sorted((layer for layer in project.mapLayers().values()
+                         if isinstance(layer, QgsVectorLayer) and layer.isValid() and layer.crs().isValid()
+                         and layer.geometryType() == GeometryType.Polygon
+                         and not layer.customProperty('geolichen/area_role', '')
+                         and not layer.customProperty('geolichen/online_area_outline', False)),
+                        key=lambda layer: layer.name().casefold())
+        climates = [layer for layer in layers
+                    if not layer.customProperty('geolichen/archive_role', '')
+                    and FitoclimateService.supports_layer(layer)]
+        choices = ((self.dock.cmbSearchBoundaryLayer, 'search_boundary_layer', layers, 'Scegli un layer poligonale'),
+                   (self.dock.cmbOnlineAreaLayer, 'online_boundary_layer', layers, 'Scegli un layer poligonale'),
+                   (self.dock.cmbFitoclimateLayer, 'local_fitoclimate_layer', climates, 'Usa la sorgente configurata'),
+                   (self.dock.cmbDeadwoodLayer, 'deadwood_layer', layers, 'Nessun rilievo configurato'))
+        for combo, key, options, placeholder in choices:
+            selected, exists = project.readEntry('GeoLichen', key, '')
+            if key == 'local_fitoclimate_layer' and not exists:
+                # Projects could previously associate the same official map with this old role.
+                selected = project.readEntry('GeoLichen', 'environment_layer/vegetation', '')[0]
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem(placeholder, '')
+            for layer in options:
+                combo.addItem(layer.name(), layer.id())
+            combo.setCurrentIndex(max(0, combo.findData(selected)))
+            combo.blockSignals(False)
+        self.dock.btnUseOnlineAreaLayer.setEnabled(bool(layers))
+
+    def _fitoclimate_layer_changed(self, *args):
+        project = QgsProject.instance()
+        project.writeEntry('GeoLichen', 'local_fitoclimate_layer', self.dock.cmbFitoclimateLayer.currentData() or '')
+        self._fitoclimate_layer = None
+        self._invalidate_candidate_results(clear_osm=False)
+        self._update_online_area_info()
+
+    def _mase_offline_changed(self, enabled):
+        QgsProject.instance().writeEntryBool('GeoLichen', 'mase_offline', enabled)
+        self._update_online_area_info()
+
+    @staticmethod
+    def _local_map_covers_box(layer, geometry):
+        crs = QgsCoordinateReferenceSystem('EPSG:4326')
+        transform = QgsCoordinateTransform(crs, layer.crs(), QgsProject.instance())
+        try:
+            return layer.extent().contains(transform.transformBoundingBox(geometry.boundingBox()))
+        except QgsCsException:
+            return False
 
     def _update_municipality_boundary_fields(self, *args):
         layer_id = self.dock.cmbMunicipalityBoundaryLayer.currentData() or ''
@@ -1102,6 +1501,1245 @@ class PluginController:
                 return lyr
         return None
 
+    @staticmethod
+    def _require_wgs84_area(geometry, crs):
+        if crs != QgsCoordinateReferenceSystem('EPSG:4326'):
+            raise ValueError('Le verifiche dei dati dell’area richiedono coordinate WGS84.')
+
+    def _update_online_area_info(self):
+        if self.dock is None or sip.isdeleted(self.dock):
+            return
+        self.dock.btnPrintDownloadError.setEnabled(bool(self._online_area_download_errors))
+        area = self.area_data_service.area()
+        archive_mode = self.dock.cmbFitoclimateMode.currentData() == 'archive'
+        buffer_trails = self.dock.cmbOsmTrailMode.currentData() == 'buffer'
+        self.dock.btnDownloadOnlineArea.setText('Prepara i layer nell’area' if self.dock.chkMaseOffline.isChecked()
+                                                else 'Scarica i layer nell’area')
+        self.dock.chkAreaTrails.setEnabled(not buffer_trails)
+        self.dock.chkAreaFitoclimate.setEnabled(not archive_mode)
+        self._update_osm_coverage()
+        self.dock.btnDownloadOnlineArea.setEnabled(
+            area is not None and not self._preparing_online_area and any(
+                check.isEnabled() and check.isChecked() for check in self.dock.onlineAreaDownloads.values()))
+        for role, status in self.dock.onlineLayerStatus.items():
+            status.setToolTip('')
+            if role == 'trails' and buffer_trails:
+                status.setText('Con il buffer' if self.dock.chkUseOsmTrails.isChecked() else 'Disattivati')
+                continue
+            if self.dock.chkMaseOffline.isChecked() and role in ('fitoclimate', 'geology'):
+                local = self._local_mase_layer(role)
+                if local is not None:
+                    status.setText('Carta locale: ' + local.name())
+                    continue
+            if role == 'fitoclimate' and archive_mode:
+                path = QgsProject.instance().readEntry('GeoLichen', 'environment_archive', '')[0]
+                status.setText('Archivio locale' if path and Path(path).is_file() else 'Archivio da scegliere')
+                continue
+            if area is None:
+                status.setText('Area da definire')
+                continue
+            try:
+                layer = self.area_data_service.require(role, area)
+                if role == 'fitoclimate':
+                    path = layer.customProperty('geolichen/area_data_file', '')
+                    if not path or not Path(path).is_file():
+                        raise ValueError('File temporaneo assente.')
+            except ValueError:
+                error = self._online_area_download_errors.get(role)
+                download_off = not self.dock.onlineAreaDownloads[role].isChecked()
+                status.setText('Download disattivato' if download_off else 'Non riuscito' if error else 'Da scaricare')
+                if error and not download_off:
+                    status.setToolTip(error)
+            else:
+                status.setText('Pronto')
+                if role == 'geology':
+                    local = self._selected_environment_layer(role)
+                    if local is not None and local.isValid():
+                        status.setText('Pronto · priorità al layer locale')
+                        status.setToolTip(f'Per l’analisi è selezionato «{local.name()}» nelle impostazioni avanzate.')
+                    else:
+                        status.setToolTip('Campo descrizione. La carta resta nascosta nella mappa finché non la attivi nel pannello Layer.')
+        if area is None:
+            self.dock.lblOnlineAreaInfo.setText('Disegna un’area sulla mappa oppure scegli un layer poligonale del progetto.')
+            return
+        metric = local_metric_crs(area.centroid().asPoint())
+        projected = QgsGeometry(area)
+        projected.transform(QgsCoordinateTransform(QgsCoordinateReferenceSystem('EPSG:4326'), metric, QgsProject.instance()))
+        self.dock.lblOnlineAreaInfo.setText(f'Area di interesse: {projected.area()/1_000_000:.2f} km²')
+
+    def _stop_online_area_capture(self):
+        tool = self._online_area_tool
+        if tool is not None:
+            self._online_area_tool = None
+            canvas = self.iface.mapCanvas()
+            if canvas.mapTool() is tool:
+                previous = getattr(self, '_online_area_previous_tool', None)
+                if previous is not None and not sip.isdeleted(previous):
+                    canvas.setMapTool(previous)
+                else:
+                    canvas.unsetMapTool(tool)
+            tool.clear()
+            tool.deleteLater()
+
+    def _start_online_area_capture(self, for_search=False):
+        if self._preparing_online_area or self._dem_download_busy or self._fitoclimate_download_busy:
+            return
+        self._cancel_active_manual_capture(restore_previous=True)
+        self.stop_confirm_point_capture()
+        self._stop_dem_area_capture()
+        self._stop_fitoclimate_area_capture()
+        self._stop_online_area_capture()
+        canvas = self.iface.mapCanvas()
+        self._online_area_crs = QgsCoordinateReferenceSystem(canvas.mapSettings().destinationCrs())
+        self._online_area_previous_tool = canvas.mapTool()
+        tool = DemAreaMapTool(canvas)
+        self._online_area_tool = tool
+        tool.areaSelected.connect(self._search_box_selected if for_search else self._online_area_selected)
+        tool.cancelled.connect(self._stop_online_area_capture)
+        canvas.setMapTool(tool)
+        instruction = ('Disegna il rettangolo per la ricerca delle località.' if for_search
+                       else 'Disegna l’area di interesse comune ai dati online.')
+        self.dock.set_status(instruction + ' Esc o clic destro annullano.')
+
+    def _search_box_selected(self, geometry):
+        crs = self._online_area_crs
+        self._stop_online_area_capture()
+        try:
+            geometry.transform(QgsCoordinateTransform(crs, QgsCoordinateReferenceSystem('EPSG:4326'), QgsProject.instance()))
+            extent = geometry.boundingBox()
+            bbox = (extent.xMinimum(), extent.yMinimum(), extent.xMaximum(), extent.yMaximum())
+            value = SearchAreaService.bbox_to_text(bbox)
+            if SearchAreaService.parse_bbox(value) is None:
+                raise ValueError('Il rettangolo disegnato è troppo piccolo o supera i limiti geografici.')
+            self.dock.txtBbox.setText(value)
+            self.dock.chkLimitSearchArea.setChecked(True)
+            self._save_search_area_settings()
+            self.dock.set_status('Rettangolo per la ricerca delle località aggiornato.')
+        except (ValueError, RuntimeError) as exc:
+            self._warn(str(exc))
+
+    def _use_online_area_layer(self):
+        if self._preparing_online_area or self._dem_download_busy or self._fitoclimate_download_busy:
+            return
+        layer = QgsProject.instance().mapLayer(self.dock.cmbOnlineAreaLayer.currentData() or '')
+        try:
+            geometry = self.area_data_service.polygon_from_layer(layer)
+        except (ValueError, RuntimeError) as exc:
+            self._warn(str(exc))
+            return
+        self._stop_online_area_capture()
+        self._set_online_area(geometry, layer.crs())
+
+    def _online_area_selected(self, geometry):
+        crs = self._online_area_crs
+        self._stop_online_area_capture()
+        self._set_online_area(geometry, crs)
+
+    def _set_online_area(self, geometry, crs):
+        try:
+            area = self.area_data_service.set_area(geometry, crs)
+            self._online_area_download_errors.clear()
+            previous = QgsProject.instance().readEntry('GeoLichen', 'online_area_outline', '')[0]
+            old = QgsProject.instance().mapLayer(previous)
+            if old is not None and old.customProperty('geolichen/online_area_outline', False):
+                QgsProject.instance().removeMapLayer(old.id())
+            layer = QgsVectorLayer('Polygon?crs=EPSG:4326', 'GeoLichen — Area di interesse', 'memory')
+            feature = QgsFeature(); feature.setGeometry(area)
+            layer.dataProvider().addFeatures([feature]); layer.updateExtents()
+            from qgis.core import QgsFillSymbol
+            layer.renderer().setSymbol(QgsFillSymbol.createSimple({'color':'0,0,0,0','outline_color':'20,130,220,220','outline_width':'0.6'}))
+            layer.setCustomProperty('geolichen/online_area_outline', True)
+            QgsProject.instance().addMapLayer(layer)
+            QgsProject.instance().writeEntry('GeoLichen', 'online_area_outline', layer.id())
+            if self.dock.cmbOsmTrailMode.currentData() == 'area':
+                self._clear_osm_trails()
+            for previous_layer in QgsProject.instance().mapLayers().values():
+                if previous_layer.customProperty('geolichen/area_role', ''):
+                    node = QgsProject.instance().layerTreeRoot().findLayer(previous_layer.id())
+                    if node is not None:node.setItemVisibilityChecked(False)
+            self._invalidate_candidate_results(clear_osm=False)
+            self._update_online_area_info()
+            self.dock.set_status('Area definita. Seleziona i dati e premi «Scarica i layer nell’area».')
+        except (ValueError, RuntimeError) as exc:
+            self._warn('Area di interesse non definita: ' + str(exc))
+
+    def _print_download_errors(self):
+        from qgis.PyQt.QtPrintSupport import QPrintDialog, QPrinter
+
+        labels = {'trails': 'Sentieri OSM dell’area', 'buffer_trails': 'Sentieri OSM del buffer',
+                  'fitoclimate': 'Carta fitoclimatica', 'dem': 'DEM TINItaly',
+                  'national_archive': 'Carte nazionali offline',
+                  'geology': GeolithologyService.LABEL}
+        report = '\n\n'.join(f'{labels.get(role, role)}\n{error}'
+                             for role, error in self._online_area_download_errors.items())
+        dialog = QDialog(self.iface.mainWindow())
+        dialog.setWindowTitle('GeoLichen — Errori di download')
+        dialog.resize(640, 360)
+        layout = QVBoxLayout(dialog)
+        details = QPlainTextEdit(report, dialog)
+        details.setReadOnly(True)
+        layout.addWidget(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        layout.addWidget(buttons)
+        buttons.rejected.connect(dialog.reject)
+        copy = buttons.addButton('Copia', QDialogButtonBox.ButtonRole.ActionRole)
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(report))
+
+        def print_report():
+            printer = QPrinter()
+            prompt = QPrintDialog(printer, dialog)
+            if prompt.exec() == QDialog.DialogCode.Accepted:
+                print_document = getattr(details.document(), 'print', None) or details.document().print_
+                print_document(printer)
+
+        print_button = buttons.addButton('Stampa…', QDialogButtonBox.ButtonRole.ActionRole)
+        print_button.clicked.connect(print_report)
+        dialog.exec()
+
+    def _choose_existing_dem_area(self):
+        path,_ = QFileDialog.getOpenFileName(self.iface.mainWindow(), 'Seleziona TINItaly già conservato', '', 'GeoTIFF (*.tif *.tiff)')
+        if not path:return
+        try:
+            self._register_tinitaly_layer(path,manual=True)
+            QgsProject.instance().writeEntry('GeoLichen','manual_dem_path',path)
+            QSettings().setValue('geolichen/manual_dem_path',path)
+            self.dock.lblDemInfo.setText('TINItaly locale selezionato. La copertura sarà verificata prima dell’analisi.')
+        except (ValueError,RuntimeError) as exc:self._warn(str(exc))
+
+    def _choose_existing_fitoclimate_area(self):
+        path, _ = QFileDialog.getOpenFileName(self.iface.mainWindow(), 'Seleziona carta già conservata',
+                                              '', 'Carte fitoclimatiche (*.gpkg *.geojson)')
+        if not path:
+            return
+        try:
+            self._register_fitoclimate(path)
+            layer = self._fitoclimate_layer
+            project = QgsProject.instance()
+            project.writeEntry('GeoLichen', 'fitoclimate_mode', 'manual')
+            project.writeEntry('GeoLichen', 'manual_fitoclimate_path', path)
+            self._load_fitoclimate_settings()
+            combo = self.dock.cmbFitoclimateLayer
+            combo.setCurrentIndex(combo.findData(layer.id()))
+            self._fitoclimate_layer = layer
+            self._invalidate_candidate_results(clear_osm=False)
+            self.dock.lblFitoclimateInfo.setText('Carta locale disponibile per il confronto con le fasce ITALIC.')
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._warn(str(exc))
+
+    def _choose_existing_geolithology(self):
+        if self._preparing_online_area:
+            return
+        path, _ = QFileDialog.getOpenFileName(self.iface.mainWindow(), 'Apri carta geolitologica offline',
+                                             '', 'Carte geolitologiche (*.gpkg *.geojson)')
+        if not path:
+            return
+        registry = QgsProviderRegistry.instance()
+        layers = [QgsVectorLayer(detail.uri(), 'Carta geolitologica locale', 'ogr')
+                  for detail in registry.querySublayers(path) if detail.providerKey() == 'ogr']
+        layers = [layer for layer in layers if GeolithologyService.supports_layer(layer)]
+        if len(layers) != 1:
+            self._warn('Il file deve contenere una sola carta poligonale con il campo descrizione. '
+                       'Per scegliere fra più carte usa i layer del progetto.')
+            return
+        layer = layers[0]
+        project = QgsProject.instance()
+        existing = next((item for item in project.mapLayers().values()
+                         if GeolithologyService.supports_layer(item) and item.source() == layer.source()), None)
+        if existing is None:
+            layer.setCustomProperty('geolichen/offline_geolithology', True)
+            project.addMapLayer(layer)
+            project.layerTreeRoot().findLayer(layer.id()).setItemVisibilityChecked(False)
+        else:
+            layer = existing
+            layer.setCustomProperty('geolichen/offline_geolithology', True)
+        combo = self.dock.cmbGeologyLayer
+        combo.setCurrentIndex(combo.findData(layer.id()))
+        field = self.dock.cmbGeologyField
+        field.setCurrentIndex(field.findText(GeolithologyService.FIELD))
+        self._environment_field_chosen('geology', GeolithologyService.FIELD)
+        self.dock.set_status(f'Carta geolitologica offline attiva: {layer.name()} · campo descrizione.')
+
+    def _local_mase_layer(self, role):
+        if role == 'geology':
+            layer = self._selected_environment_layer(role)
+            return layer if GeolithologyService.supports_layer(layer) else None
+        layer = QgsProject.instance().mapLayer(self.dock.cmbFitoclimateLayer.currentData() or '')
+        return layer if FitoclimateService.supports_layer(layer) else None
+
+    def _prepare_national_environment_archive(self):
+        if self._preparing_online_area or self._dem_download_busy or self._fitoclimate_download_busy:
+            return
+        project = QgsProject.instance()
+        project_session = project._geolichen_area_session_token
+        previous = project.readEntry('GeoLichen', 'national_environment_archive', '')[0]
+        service = NationalArchiveService()
+        self._preparing_online_area = True
+        self._update_online_area_info()
+        dialog = QProgressDialog('Preparazione delle carte nazionali…', 'Annulla', 0, 100, self.iface.mainWindow())
+        dialog.setWindowTitle('GeoLichen — Carte nazionali offline')
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoReset(False)
+
+        def update(value, message):
+            dialog.setLabelText(message)
+            dialog.setValue(value)
+
+        def cancelled():
+            return (self.dock is None or sip.isdeleted(self.dock) or sip.isdeleted(dialog) or dialog.wasCanceled()
+                    or project._geolichen_area_session_token != project_session)
+
+        try:
+            path = previous if previous and Path(previous).is_file() else service.fetch(update, cancelled)
+            if not cancelled():
+                self._open_national_environment_archive(path)
+                self._online_area_download_errors.pop('national_archive', None)
+        except InterruptedError:
+            if self.dock is not None and not sip.isdeleted(self.dock):
+                self.dock.set_status('Preparazione delle carte nazionali annullata.')
+        except (OSError, ValueError, RuntimeError) as exc:
+            if not cancelled():
+                self._online_area_download_errors['national_archive'] = str(exc)
+                self._warn(str(exc))
+        finally:
+            self._preparing_online_area = False
+            if not sip.isdeleted(dialog):
+                dialog.close()
+                dialog.deleteLater()
+            self._update_online_area_info()
+
+    def _open_national_environment_archive(self, path):
+        path = str(Path(path).resolve())
+        climate = self.area_data_service.environment_archive_layer(path, 'fitoclimate', national=True)
+        geology = self.area_data_service.environment_archive_layer(path, 'geology', national=True)
+
+        project = QgsProject.instance()
+        climate.setCustomProperty('geolichen/fitoclimate', True)
+        climate.setCustomProperty('geolichen/attribution', FitoclimateService.ATTRIBUTION)
+        geology.setCustomProperty('geolichen/offline_geolithology', True)
+        geology.setCustomProperty('geolichen/attribution', NationalArchiveService.ATTRIBUTION)
+        self._store_environment_field(geology, 'geology', GeolithologyService.FIELD, 'automatic')
+        added = [layer for layer in (climate, geology) if project.mapLayer(layer.id()) is None]
+        project.addMapLayers(added)
+        for layer in added:
+            project.layerTreeRoot().findLayer(layer.id()).setItemVisibilityChecked(False)
+
+        project.writeEntry('GeoLichen', 'national_environment_archive', path)
+        project.writeEntry('GeoLichen', 'fitoclimate_mode', 'manual')
+        project.writeEntry('GeoLichen', 'manual_fitoclimate_path', path)
+        project.writeEntry('GeoLichen', 'local_fitoclimate_layer', climate.id())
+        project.writeEntry('GeoLichen', 'environment_layer/geology', geology.id())
+        project.writeEntryBool('GeoLichen', 'mase_offline', True)
+        self._refresh_layers()
+        self._load_fitoclimate_settings()
+        self._fitoclimate_layer = climate
+        self.current_environment_result = None
+        self._invalidate_candidate_results(clear_osm=False)
+        self.dock.lblFitoclimateInfo.setText('Carta fitoclimatica nazionale MASE / CNR attiva.')
+        self.dock.set_status('Carte nazionali offline attive · Fitoclima MASE / CNR · Litologia ISPRA, campo descrizione.')
+
+    def _choose_environment_archive(self):
+        if self._preparing_online_area or self._dem_download_busy or self._fitoclimate_download_busy:
+            return
+        project = QgsProject.instance()
+        previous = project.readEntry('GeoLichen', 'environment_archive', '')[0]
+        path, _ = QFileDialog.getOpenFileName(self.iface.mainWindow(), 'Usa archivio ambientale locale',
+                                              previous, 'GeoPackage (*.gpkg)')
+        if not path:
+            return
+        try:
+            registry = QgsProviderRegistry.instance()
+            if any(detail.name() == NationalArchiveService.TABLE for detail in registry.querySublayers(path)):
+                self._open_national_environment_archive(path)
+            else:
+                self._open_environment_archive(path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._warn(str(exc))
+
+    def _open_environment_archive(self, path):
+        path = str(Path(path).resolve())
+        project = QgsProject.instance()
+        layers = {role: self.area_data_service.environment_archive_layer(path, role)
+                  for role in self.area_data_service.ARCHIVE_LAYERS}
+        climate = layers['fitoclimate']
+        climate.setCustomProperty('geolichen/fitoclimate', True)
+        climate.setCustomProperty('geolichen/archive_role', 'fitoclimate')
+        climate.setCustomProperty('geolichen/attribution', FitoclimateService.ATTRIBUTION)
+        for role, field, title in (('geology', 'LITOLOGIA', 'Carta geologica 1:250.000'),
+                                   ('soil', 'PH_1M', 'Carta pedologica 1:250.000')):
+            layer = layers[role]
+            layer.setCustomProperty('geolichen/archive_role', role)
+            layer.setCustomProperty('geolichen/attribution', f'{title}, Regione Lombardia — CC BY 4.0.')
+            saved = self._environment_saved_field(layer, role)
+            if not (saved and saved.get('origin') == 'manual' and saved['field'] in layer.fields().names()):
+                self._store_environment_field(layer, role, field, 'automatic')
+        project.writeEntry('GeoLichen', 'environment_archive', path)
+        project.writeEntry('GeoLichen', 'fitoclimate_mode', 'archive')
+        project.addMapLayers([layer for layer in layers.values() if project.mapLayer(layer.id()) is None])
+        for layer in layers.values():
+            project.layerTreeRoot().findLayer(layer.id()).setItemVisibilityChecked(False)
+        self._refresh_layers()
+        self._load_fitoclimate_settings()
+        self._fitoclimate_layer = climate
+        self.current_environment_result = None
+        self._invalidate_candidate_results(clear_osm=False)
+        self.dock.set_status('Archivio ambientale attivo. Fitoclima per l’Italia, geologia e suoli per la Lombardia.')
+
+    def _area_trails_for_analysis(self, geometry):
+        layer = self.area_data_service.require('trails', geometry)
+        return OsmTrailResult(success=True, layer=layer, feature_count=layer.featureCount(), from_cache=True,
+                              endpoint=str(layer.customProperty('geolichen/osm_endpoint', '')),
+                              warning=('Dati temporanei dell’area di interesse; nessuna richiesta per questo buffer. '
+                                       + str(layer.customProperty('geolichen/osm_archive_warning', ''))))
+
+    def _buffer_trail_signature(self):
+        if (self.dock is None or sip.isdeleted(self.dock) or self.dock.cmbOsmTrailMode.currentData() != 'buffer'
+                or not self.dock.chkUseOsmTrails.isChecked() or self.search_extent is None
+                or self.search_extent.isEmpty()):
+            return None
+        return (QgsProject.instance()._geolichen_area_session_token, self._analysis_record_key,
+                self.osm_trail_service.endpoint, bytes(self.search_extent.asWkb()))
+
+    def _trails_for_current_buffer(self):
+        if not self.dock.chkUseOsmTrails.isChecked() or self.search_extent is None or self.search_extent.isEmpty():
+            return None
+        if self.dock.cmbOsmTrailMode.currentData() == 'area':
+            try:
+                return self._area_trails_for_analysis(self.search_extent)
+            except ValueError as exc:
+                return OsmTrailResult(success=False, error=str(exc))
+        result = self._buffer_trails_result
+        if result is not None and self._buffer_trails_key == self._buffer_trail_signature():
+            if not result.success or (result.layer is not None and not sip.isdeleted(result.layer)
+                                      and result.layer.isValid()):
+                return result
+        return None
+
+    def _update_osm_coverage(self):
+        if self.dock is None or sip.isdeleted(self.dock):
+            return
+        per_buffer = self.dock.cmbOsmTrailMode.currentData() == 'buffer'
+        enabled = self.dock.chkUseOsmTrails.isChecked()
+        texts = ('GeoLichen cerca o scarica i sentieri quando crei il buffer. Il primo download può richiedere tempo.'
+                 if per_buffer else 'Definisci un’area di interesse e scarica i sentieri una volta. I buffer coperti li riusano.')
+        self.dock.lblOsmDownloadNotice.setText(texts)
+        self.dock.lblOsmDownloadNotice.setVisible(enabled)
+        result = self._trails_for_current_buffer()
+        retry = False
+        if not enabled:
+            text = 'Sentieri OSM disattivati.'
+        elif self.search_extent is None or self.search_extent.isEmpty():
+            text = 'Crea un buffer per verificarne la copertura.'
+        elif self._preparing_buffer_trails:
+            text = 'Preparazione dei sentieri per il buffer in corso…'
+        elif result is None:
+            text = 'Sentieri del buffer da preparare.'
+        elif result.success:
+            text = ('Buffer coperto dai dati disponibili.' if result.feature_count
+                    else 'Dati disponibili per il buffer. OSM ha restituito un layer senza percorsi.')
+        else:
+            retry = per_buffer
+            text = ('Sentieri del buffer non disponibili.' if per_buffer else
+                    f'{result.error} Puoi anche scegliere «Scarica con il buffer».')
+        mode = self.dock.cmbOsmTrailMode.currentText()
+        self.dock.lblOsmCoverage.setText(f'Sentieri OSM · {mode}\n{text}' if enabled else text)
+        self.dock.btnRetryBufferTrails.setVisible(retry)
+
+    def _retry_buffer_trails(self):
+        if self._matches_analysis_record():
+            self._invalidate_candidate_results()
+            self._prepare_buffer_trails()
+
+    def _prepare_buffer_trails(self):
+        key = self._buffer_trail_signature()
+        if key is None or self._preparing_online_area or self._preparing_buffer_trails:
+            return
+        if not self._matches_analysis_record() or self._trails_for_current_buffer() is not None:
+            return
+        self._clear_osm_trails()
+        self._preparing_buffer_trails = True
+        self._update_osm_coverage()
+        try:
+            geometry = QgsGeometry(self.search_extent)
+            crs = QgsCoordinateReferenceSystem('EPSG:4326')
+            with self.performance_service.measure('download_sentieri_osm_buffer') as timing:
+                result = self._download_area_trails(geometry, crs, buffer=True)
+                timing.update(success=result.success, from_cache=result.from_cache, feature_count=result.feature_count)
+        except (OSError, ValueError, RuntimeError) as exc:
+            result = OsmTrailResult(success=False, error=str(exc))
+        finally:
+            self._preparing_buffer_trails = False
+        if key != self._buffer_trail_signature():
+            self._update_osm_coverage()
+            return
+        if not self._matches_analysis_record():
+            self._update_osm_coverage()
+            return
+        self._buffer_trails_key = key
+        self._buffer_trails_result = result
+        if result.success and result.layer is not None:
+            self.current_osm_trail_layer = result.layer
+            result.layer.setName('GeoLichen — Sentieri OSM del buffer')
+            result.layer.setCustomProperty('geolichen/osm_buffer', True)
+            result.layer.setCustomProperty('geolichen/output', True)
+            QgsProject.instance().addMapLayer(result.layer)
+            self._update_osm_visibility()
+            self.dock.set_osm_trails_info(result.warning or '')
+        else:
+            self._online_area_download_errors['buffer_trails'] = result.error or 'Dati OSM non disponibili.'
+            self.dock.set_osm_trails_info(self._online_area_download_errors['buffer_trails'])
+        self._update_online_area_info()
+
+    def _download_area_trails(self, area, crs, *, buffer=False):
+        from qgis.core import QgsFeedback
+        feedback = QgsFeedback()
+        self._online_area_feedback = feedback
+        message = 'Download sentieri per il buffer…' if buffer else 'Download sentieri nell’area di interesse…'
+        cancel_label = 'Stop sequenza' if self._batch_can_stop() else 'Annulla'
+        dialog = QProgressDialog(message, cancel_label, 0, 0, self.iface.mainWindow())
+        dialog.setWindowTitle('GeoLichen — Sentieri Dresel')
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.canceled.connect(feedback.cancel)
+        dialog.canceled.connect(self._batch_cancel_download)
+        try:
+            result = self.osm_trail_service.fetch(area, crs, feedback=feedback)
+            if feedback.isCanceled():
+                raise InterruptedError('Download dei sentieri annullato.')
+            return result
+        finally:
+            self._online_area_feedback = None
+            if not sip.isdeleted(dialog):
+                dialog.hide()
+                dialog.deleteLater()
+
+    def _download_area_geology(self, area):
+        dialog = QProgressDialog('Preparazione Carta geolitologica…', 'Annulla', 0, 100, self.iface.mainWindow())
+        dialog.setWindowTitle('GeoLichen — Carta geolitologica')
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoReset(False)
+
+        def update(value, message):
+            dialog.setLabelText(message)
+            dialog.setValue(value)
+
+        def cancelled():
+            return self.dock is None or sip.isdeleted(self.dock) or sip.isdeleted(dialog) or dialog.wasCanceled()
+
+        try:
+            with self.performance_service.measure('download_carta_geolitologica') as timing:
+                layer = self.geolithology_service.fetch(area, update, cancelled,
+                                                        offline=self.dock.chkMaseOffline.isChecked())
+                timing.update(feature_count=layer.featureCount())
+            return layer
+        finally:
+            if not sip.isdeleted(dialog):
+                dialog.close()
+                dialog.deleteLater()
+
+    def _download_online_area(self):
+        if self._preparing_online_area or self._preparing_buffer_trails or self._dem_download_busy or self._fitoclimate_download_busy:
+            return
+        area = self.area_data_service.area()
+        if area is None:
+            self._warn('Definisci prima l’area di interesse sulla mappa.')
+            return
+        roles = [role for role, check in self.dock.onlineAreaDownloads.items() if check.isEnabled() and check.isChecked()]
+        if not roles:
+            self._warn('Seleziona almeno un layer da scaricare nell’area di interesse.')
+            return
+        self._preparing_online_area = True
+        action_states = []
+        for name in ('btnAnalyze','btnAutomaticPoint','btnHabitatSuitability','btnUseLocalityCentroid',
+                     'btnManualPoint','btnManualLine','btnReuseConfirmedPoint','btnClearDownloadCache'):
+            widget = getattr(self.dock,name,None)
+            if widget is not None:
+                action_states.append((widget,widget.isEnabled()))
+                widget.setEnabled(False)
+        self.dock.btnDefineOnlineArea.setEnabled(False)
+        self.dock.btnDownloadOnlineArea.setEnabled(False)
+        messages = []
+        crs = QgsCoordinateReferenceSystem('EPSG:4326')
+        signature = area.asWkt(14)
+        try:
+            for role in roles:
+                if sip.isdeleted(self.dock):
+                    break
+                try:
+                    self._online_area_download_errors.pop(role, None)
+                    notice = ''
+                    self.dock.set_status('Preparazione ' + self.area_data_service.label(role) + ' nell’area di interesse…')
+                    if self.dock.chkMaseOffline.isChecked() and role in ('fitoclimate', 'geology'):
+                        local = self._local_mase_layer(role)
+                        if local is not None and self._local_map_covers_box(local, area):
+                            messages.append(f'{self.area_data_service.label(role)}: disponibile da «{local.name()}»')
+                            continue
+                    if role == 'fitoclimate':
+                        result = self._fetch_fitoclimate(area, crs, 0.1)
+                        path = self.area_data_service.copy_file(result['path'], 'Carta_fitoclimatica_temporanea.geojson')
+                        source = QgsVectorLayer(path, 'Carta fitoclimatica', 'ogr')
+                        layer = self.area_data_service.memory_copy(source, 'GeoLichen — Carta fitoclimatica temporanea')
+                        layer.setCustomProperty('geolichen/fitoclimate', True)
+                        layer.setCustomProperty('geolichen/attribution', FitoclimateService.ATTRIBUTION)
+                        if result.get('from_cache'):
+                            notice = 'ritaglio conservato sul disco'
+                    elif role == 'geology':
+                        try:
+                            self.area_data_service.require(role, area)
+                        except ValueError:
+                            layer = self._download_area_geology(area)
+                        else:
+                            messages.append('Carta geolitologica già pronta per l’area')
+                            continue
+                        if layer.customProperty('geolichen/from_archive', False):
+                            notice = 'ritaglio conservato sul disco'
+                        self._store_environment_field(layer, role, GeolithologyService.FIELD, 'automatic')
+                        path, result = '', dict(metadata={'dataset': GeolithologyService.DATASET,
+                                                         'field': GeolithologyService.FIELD,
+                                                         'attribution': GeolithologyService.ATTRIBUTION})
+                    else:
+                        if not self.dock.chkAreaTrails.isChecked():
+                            continue
+                        try:
+                            prepared = self.area_data_service.require('trails', area)
+                        except ValueError:
+                            prepared = None
+                        if (prepared is not None and prepared.customProperty('geolichen/osm_endpoint', '')
+                                == self.osm_trail_service.endpoint):
+                            messages.append('Sentieri OSM già pronti per l’area')
+                            continue
+                        with self.performance_service.measure('download_sentieri_osm') as timing:
+                            osm = self._download_area_trails(area, crs)
+                            timing.update(success=osm.success, from_cache=osm.from_cache, feature_count=osm.feature_count)
+                        if not osm.success or osm.layer is None:
+                            raise ValueError(osm.error or 'Dresel non ha restituito un layer completo.')
+                        notice = osm.warning or ''
+                        archive_warning = osm.layer.customProperty('geolichen/osm_archive_warning', '')
+                        if archive_warning:
+                            self._online_area_download_errors[role] = str(archive_warning)
+                        path, result, layer = '', dict(metadata={}), osm.layer
+                        layer.setName('GeoLichen — Sentieri OSM temporanei dell’area')
+                    current = self.area_data_service.area()
+                    if current is None or current.asWkt(14) != signature:
+                        raise InterruptedError('Area di interesse cambiata durante il download.')
+                    number = 1 + sum(item.customProperty('geolichen/area_role', '') == role
+                                     for item in QgsProject.instance().mapLayers().values())
+                    layer.setName(layer.name() + f' {number}')
+                    self.area_data_service.publish(role, layer, path, result.get('metadata'))
+                    if role == 'fitoclimate':
+                        self.dock.cmbFitoclimateMode.setCurrentIndex(self.dock.cmbFitoclimateMode.findData('automatic'))
+                        self._fitoclimate_layer = layer
+                        self.dock.lblFitoclimateInfo.setText(
+                            'Carta dell’area pronta. Mostra il macroclima e il termotipo dei candidati.')
+                        QgsProject.instance().layerTreeRoot().findLayer(layer.id()).setItemVisibilityChecked(False)
+                    elif role == 'trails':
+                        self.dock.chkUseOsmTrails.setChecked(True)
+                        self.current_osm_trail_layer = layer
+                        self._update_osm_visibility()
+                    else:
+                        QgsProject.instance().layerTreeRoot().findLayer(layer.id()).setItemVisibilityChecked(False)
+                    messages.append(self.area_data_service.label(role) + ': pronto' + (' — ' + notice if notice else ''))
+                except (OSError, ValueError, RuntimeError, InterruptedError) as exc:
+                    messages.append(self.area_data_service.label(role) + ': ' + str(exc))
+                    if isinstance(exc, InterruptedError):break
+                    self._online_area_download_errors[role] = str(exc)
+            self._invalidate_candidate_results(clear_osm=False)
+            self.dock.set_status(' | '.join(messages))
+        finally:
+            self._preparing_online_area = False
+            if not sip.isdeleted(self.dock):
+                self.dock.btnDefineOnlineArea.setEnabled(True)
+                self._update_online_area_info()
+            for widget,enabled in action_states:
+                if not sip.isdeleted(widget):widget.setEnabled(enabled)
+
+    def _cache_protected_paths(self):
+        paths = set()
+        for layer in QgsProject.instance().mapLayers().values():
+            try:
+                source = layer.source()
+                uri = QgsProviderRegistry.instance().decodeUri(layer.providerType(), source)
+                value = uri.get('path') or source.split('|', 1)[0]
+                if str(value).startswith('file:'):
+                    from qgis.PyQt.QtCore import QUrl
+                    value = QUrl(str(value)).toLocalFile()
+                if not value or '://' in str(value):
+                    continue
+                path = Path(value)
+                if path.is_file():
+                    paths.add(str(path.resolve()))
+                    if self._layer_is_raster(layer) and path.suffix.lower() == '.vrt':
+                        from osgeo import gdal
+                        dataset = gdal.OpenEx(str(path), gdal.OF_RASTER | gdal.OF_READONLY)
+                        if dataset is not None:
+                            paths.update(str(Path(item).resolve()) for item in dataset.GetFileList() or []
+                                         if '://' not in item)
+                        else:
+                            paths.add(str(self.tinitaly_dem_service.cache_dir))
+                        dataset = None
+            except (OSError, ValueError, RuntimeError):
+                # If an indirect raster source cannot be inspected, retain DEMs conservatively.
+                paths.add(str(self.tinitaly_dem_service.cache_dir))
+        for key in ('manual_dem_path', 'manual_fitoclimate_path'):
+            for value in (QgsProject.instance().readEntry('GeoLichen', key, '')[0],
+                          QSettings().value('geolichen/' + key, '')):
+                if value:
+                    paths.add(str(Path(value).resolve()))
+        return paths
+
+    def _open_cache_cleanup(self):
+        if (getattr(self, '_cache_cleanup_running', False) or self._preparing_online_area or self._dem_download_busy
+                or self._fitoclimate_download_busy or getattr(self, '_automatic_point_running', False)
+                or self._ecological_choice_running or self._candidate_dialog_busy
+                or getattr(self.performance_service, '_active', {})):
+            self._warn('Attendi il completamento dell’operazione in corso prima di svuotare la cache.')
+            return
+        self._cache_cleanup_running = True
+        self._cache_cleanup_cancelled = False
+        self.dock.btnClearDownloadCache.setEnabled(False)
+        dialog = None
+        try:
+            service = CacheCleanupService()
+            plan = service.scan(self._cache_protected_paths())
+            dialog = CacheCleanupDialog(plan, self.iface.mainWindow())
+            self._cache_cleanup_dialog = dialog
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            if self._cache_cleanup_cancelled or sip.isdeleted(self.dock):
+                return
+            if self._dem_download_busy or self._fitoclimate_download_busy:
+                self._warn('Download in corso: la cache è stata conservata.')
+                return
+            result = service.clear(dialog.selected_entries(), self._cache_protected_paths())
+            # Do not reset Overpass cooldown/rate limits or current analysis outputs.
+            removed_paths = {str(Path(path).resolve()) for path in result['paths']}
+            for path in list(self.tinitaly_dem_service._verified_files):
+                if str(Path(path).resolve()) in removed_paths:
+                    self.tinitaly_dem_service._verified_files.pop(path, None)
+            message = (f'Cache svuotata: {result["removed"]} file, {format_bytes(result["bytes"])} liberati. '
+                       f'{len(plan["protected"])} file protetti; {result["skipped"]} file conservati perché cambiati o in uso. '
+                       'Le prossime ricerche potranno richiedere nuovi download.')
+            if result['errors']:
+                message += ' Alcuni file non sono stati eliminati per un errore di accesso.'
+            self.dock.set_status(message)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._warn('Pulizia cache non completata: ' + str(exc))
+        finally:
+            self._cache_cleanup_running = False
+            self._cache_cleanup_dialog = None
+            if dialog is not None:
+                dialog.deleteLater()
+            if not sip.isdeleted(self.dock):
+                self.dock.btnClearDownloadCache.setEnabled(True)
+
+    def _load_fitoclimate_settings(self):
+        project = QgsProject.instance()
+        self.dock.chkMaseOffline.blockSignals(True)
+        self.dock.chkMaseOffline.setChecked(project.readBoolEntry('GeoLichen', 'mase_offline', False)[0])
+        self.dock.chkMaseOffline.blockSignals(False)
+        mode = (project.readEntry('GeoLichen', 'fitoclimate_mode', '')[0]
+                or QSettings().value('geolichen/fitoclimate_mode', 'off'))
+        combo = self.dock.cmbFitoclimateMode
+        combo.blockSignals(True)
+        combo.setCurrentIndex(max(0, combo.findData(mode)))
+        combo.blockSignals(False)
+        self._fitoclimate_layer = None
+        for layer in project.mapLayers().values():
+            if layer.customProperty('geolichen/fitoclimate', False):
+                node = project.layerTreeRoot().findLayer(layer.id())
+                if node is not None:
+                    node.setItemVisibilityChecked(False)
+        self._update_online_area_info()
+
+    def _fitoclimate_mode_changed(self, *args):
+        mode = self.dock.cmbFitoclimateMode.currentData()
+        if mode not in ('off', 'automatic', 'manual', 'archive'):
+            return
+        if mode != 'archive':
+            QSettings().setValue('geolichen/fitoclimate_mode', mode)
+        QgsProject.instance().writeEntry('GeoLichen', 'fitoclimate_mode', mode)
+        self._fitoclimate_layer = None
+        self._stop_fitoclimate_area_capture()
+        self._invalidate_candidate_results(clear_osm=False)
+        self._update_online_area_info()
+
+    def _register_fitoclimate(self, path, geometry=None):
+        project = QgsProject.instance()
+        file = Path(path).resolve()
+        if not file.is_file() or file.suffix.lower() not in ('.gpkg', '.geojson'):
+            raise ValueError('Scegli una carta fitoclimatica GeoPackage o GeoJSON già conservata.')
+        path = str(file)
+        layer = next((item for item in project.mapLayers().values()
+                      if FitoclimateService.supports_layer(item) and (
+                          item.source() == path or
+                          QgsProviderRegistry.instance().decodeUri(item.providerType(), item.source()).get('path') == path)), None)
+        if layer is None:
+            layer = QgsVectorLayer(path, 'Carta fitoclimatica — MASE / CNR', 'ogr')
+        if not FitoclimateService.supports_layer(layer):
+            raise ValueError('Carta fitoclimatica non leggibile. Servono poligoni e i campi d_macrocli, d_macrocl1 e d_macrocl2.')
+        wgs84 = QgsCoordinateReferenceSystem('EPSG:4326')
+        if file.suffix.lower() == '.geojson':
+            extent = layer.extent() if geometry is None else self.fitoclimate_service.extent(geometry, wgs84)
+            self.fitoclimate_service.validate(path, extent)
+        elif geometry is not None:
+            transform = QgsCoordinateTransform(wgs84, layer.crs(), project)
+            if not layer.extent().contains(transform.transformBoundingBox(geometry.boundingBox())):
+                raise ValueError('Il buffer esce dall’estensione della carta fitoclimatica del GeoPackage.')
+        if project.mapLayer(layer.id()) is None:
+            layer.setCustomProperty('geolichen/fitoclimate', True)
+            layer.setCustomProperty('geolichen/attribution', FitoclimateService.ATTRIBUTION)
+            project.addMapLayer(layer)
+        if layer.customProperty('geolichen/fitoclimate', False):
+            node = project.layerTreeRoot().findLayer(layer.id())
+            if node is not None:
+                node.setItemVisibilityChecked(False)
+        self._fitoclimate_layer = layer
+
+    def _fetch_fitoclimate(self, geometry, crs, padding):
+        if not self._preparing_online_area:
+            self._require_wgs84_area(geometry, crs)
+            return self.area_data_service.info('fitoclimate', geometry)
+        if self._fitoclimate_download_busy or self._dem_download_busy:
+            raise InterruptedError('Un’acquisizione online è già in corso.')
+        self._fitoclimate_download_busy = True
+        self._fitoclimate_download_cancelled = False
+        cancel_label = 'Stop sequenza' if self._batch_can_stop() else 'Annulla'
+        progress = QProgressDialog('Preparazione carta fitoclimatica…', cancel_label, 0, 100, self.iface.mainWindow())
+        progress.setWindowTitle('GeoLichen — Carta fitoclimatica')
+        progress.canceled.connect(self._batch_cancel_download)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        states = []
+        for name in ('btnAnalyze', 'btnAutomaticPoint', 'btnHabitatSuitability',
+                     'btnUseLocalityCentroid', 'btnManualPoint', 'btnManualLine',
+                     'btnReuseConfirmedPoint', 'btnDownloadDemArea', 'cmbDemMode',
+                     'btnDownloadFitoclimateArea', 'cmbFitoclimateMode', 'btnClearDownloadCache'):
+            widget = getattr(self.dock, name, None)
+            if widget is not None:
+                states.append((widget, not widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled)))
+                widget.setEnabled(False)
+        measure = (self.performance_service.measure if self.performance_service is not None
+                   else lambda name: nullcontext({}))
+        def update(value, message):
+            if not sip.isdeleted(progress):
+                progress.setLabelText(message)
+                progress.setValue(value)
+        try:
+            with measure('download_carta_fitoclimatica') as timing:
+                result = self.fitoclimate_service.fetch(
+                    geometry, crs, padding=padding, progress=update,
+                    cancelled=lambda: self._fitoclimate_download_cancelled or sip.isdeleted(progress) or progress.wasCanceled(),
+                    offline=self.dock.chkMaseOffline.isChecked())
+                timing.update(from_cache=result['from_cache'], feature_count=result['metadata']['feature_count'])
+            return result
+        finally:
+            self._fitoclimate_download_busy = False
+            if not sip.isdeleted(progress):
+                progress.hide()
+                progress.deleteLater()
+            for widget, enabled in states:
+                if not sip.isdeleted(widget):
+                    widget.setEnabled(enabled)
+
+    def _ensure_fitoclimate(self, geometry):
+        local_id = self.dock.cmbFitoclimateLayer.currentData()
+        local = QgsProject.instance().mapLayer(local_id) if local_id else None
+        if (FitoclimateService.supports_layer(local) and
+                (not self.dock.chkMaseOffline.isChecked() or self._local_map_covers_box(local, geometry))):
+            self._fitoclimate_layer = local
+            self.dock.lblFitoclimateInfo.setText('Carta fitoclimatica locale: ' + local.name())
+            return True
+        mode = self.dock.cmbFitoclimateMode.currentData()
+        self._fitoclimate_layer = None
+        if mode not in ('automatic', 'manual', 'archive'):
+            return True
+        key, signature = self._analysis_record_key, bytes(geometry.asWkb())
+        try:
+            if mode == 'automatic':
+                try:
+                    prepared = self.area_data_service.require('fitoclimate', geometry)
+                except ValueError:
+                    cached = self.fitoclimate_service.cached(geometry, QgsCoordinateReferenceSystem('EPSG:4326'))
+                    if cached is None:
+                        raise
+                    self._register_fitoclimate(cached['path'], geometry)
+                    prepared = self._fitoclimate_layer
+                if 'd_macrocl1' not in prepared.fields().names():
+                    raise ValueError('Campo d_macrocl1 assente dal layer dell’area.')
+                layer, feature = self._valid_input_or_active_layer(), self._selected_feature()
+                if (key != self._analysis_record_key or layer is None or feature is None
+                        or key != (layer.id(), feature.id()) or self.search_extent is None
+                        or signature != bytes(self.search_extent.asWkb())):
+                    raise InterruptedError('Record o area cambiati: riesegui l’analisi.')
+                self._fitoclimate_layer = prepared
+                action = 'dell’area riutilizzata'
+            elif mode == 'archive':
+                project = QgsProject.instance()
+                path = project.readEntry('GeoLichen', 'environment_archive', '')[0]
+                layer = self.area_data_service.environment_archive_layer(path, 'fitoclimate')
+                required = QgsGeometry(geometry)
+                required.transform(QgsCoordinateTransform(QgsCoordinateReferenceSystem('EPSG:4326'), layer.crs(), project))
+                if not layer.extent().contains(required.boundingBox()):
+                    raise ValueError('Il buffer esce dall’estensione della carta fitoclimatica dell’archivio.')
+                self._fitoclimate_layer = layer
+                action = 'dall’archivio locale'
+            else:
+                path = (QgsProject.instance().readEntry('GeoLichen', 'manual_fitoclimate_path', '')[0]
+                        or QSettings().value('geolichen/manual_fitoclimate_path', ''))
+                self._register_fitoclimate(path, geometry)
+                action = 'manuale disponibile sul disco'
+            self.dock.lblFitoclimateInfo.setText('Carta fitoclimatica ' + action + '. Macroclima e termotipo, '
+                'scala 1:250.000. Confronto indicativo con le fasce ITALIC. '
+                'MASE / CNR — CC BY 4.0.')
+            return True
+        except (OSError, ValueError, RuntimeError, InterruptedError) as exc:
+            if not sip.isdeleted(self.dock):
+                self.dock.lblFitoclimateInfo.setText('Carta fitoclimatica non pronta: ' + str(exc))
+                self._warn('Carta fitoclimatica: ' + str(exc) + '\nNessun punto è stato confermato. '
+                           'Controlla la copertura o scegli «Layer locali già caricati» nella configurazione.')
+            return False
+
+    def _stop_fitoclimate_area_capture(self):
+        tool = self._fitoclimate_area_tool
+        if tool is not None:
+            self._fitoclimate_area_tool = None
+            canvas = self.iface.mapCanvas()
+            if canvas.mapTool() is tool:
+                previous = getattr(self, '_fitoclimate_previous_tool', None)
+                if previous is not None and not sip.isdeleted(previous):
+                    canvas.setMapTool(previous)
+                else:
+                    canvas.unsetMapTool(tool)
+            tool.clear()
+            tool.deleteLater()
+
+    def _start_fitoclimate_area_capture(self):
+        if self._fitoclimate_download_busy or self._dem_download_busy:
+            return
+        self._cancel_active_manual_capture(restore_previous=True)
+        self.stop_confirm_point_capture()
+        self._stop_dem_area_capture()
+        self._stop_fitoclimate_area_capture()
+        canvas = self.iface.mapCanvas()
+        self._fitoclimate_previous_tool = canvas.mapTool()
+        self._fitoclimate_area_crs = QgsCoordinateReferenceSystem(canvas.mapSettings().destinationCrs())
+        tool = DemAreaMapTool(canvas)
+        self._fitoclimate_area_tool = tool
+        tool.areaSelected.connect(self._download_manual_fitoclimate_area)
+        tool.cancelled.connect(self._stop_fitoclimate_area_capture)
+        canvas.setMapTool(tool)
+        self.dock.set_status('Trascina un rettangolo per la carta fitoclimatica da conservare. Esc o clic destro annullano.')
+
+    def _download_manual_fitoclimate_area(self, geometry):
+        crs = self._fitoclimate_area_crs
+        self._stop_fitoclimate_area_capture()
+        try:
+            answer = QMessageBox.question(self.iface.mainWindow(), 'Scarica area fitoclimatica',
+                'Scaricare i poligoni fitoclimatici con i loro attributi e conservarli sul computer? '
+                'Le aree già archiviate vengono riutilizzate. Fonte MASE / CNR, CC BY 4.0.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            destination, _ = QFileDialog.getSaveFileName(self.iface.mainWindow(), 'Conserva carta fitoclimatica',
+                                                        'Carta_fitoclimatica.geojson', 'GeoJSON (*.geojson)')
+            if not destination:
+                return
+            if not destination.lower().endswith('.geojson'):
+                destination += '.geojson'
+            if Path(destination).exists():
+                raise ValueError('Scegli un nome nuovo per conservare la carta fitoclimatica.')
+            result = self._fetch_fitoclimate(geometry, crs, 0.0)
+            if self._fitoclimate_download_cancelled or sip.isdeleted(self.dock):
+                return
+            path = self.fitoclimate_service.export(result, destination)
+            QgsProject.instance().writeEntry('GeoLichen', 'manual_fitoclimate_path', path)
+            QSettings().setValue('geolichen/manual_fitoclimate_path', path)
+            self._register_fitoclimate(path)
+            self.dock.lblFitoclimateInfo.setText('Carta fitoclimatica conservata: ' + path + '. Fonte MASE / CNR, CC BY 4.0.')
+            self._invalidate_candidate_results(clear_osm=False)
+        except (OSError, ValueError, RuntimeError, InterruptedError) as exc:
+            self._warn('Carta fitoclimatica non conservata: ' + str(exc))
+
+    def _load_dem_settings(self, *args):
+        self._online_area_download_errors.clear()
+        self._update_online_area_info()
+        self._load_fitoclimate_settings()
+        self._load_osm_settings()
+        self._hide_tinitaly_after_confirmation()
+        self._tinitaly_layer = None
+        project = QgsProject.instance()
+        mode = project.readEntry('GeoLichen', 'dem_mode', '')[0] or QSettings().value('geolichen/dem_mode', 'automatic')
+        combo = self.dock.cmbDemMode
+        combo.blockSignals(True)
+        combo.setCurrentIndex(max(0, combo.findData(mode)))
+        combo.blockSignals(False)
+        self.dock.btnDownloadDemArea.setVisible(mode == 'manual')
+
+    def _load_osm_settings(self):
+        project = QgsProject.instance()
+        self.dock.chkAreaTrails.setChecked(QSettings().value('geolichen/download_dresel_trails', True, type=bool))
+        mode = project.readEntry('GeoLichen', 'osm_trail_mode', 'area')[0]
+        combo = self.dock.cmbOsmTrailMode
+        combo.blockSignals(True)
+        combo.setCurrentIndex(max(0, combo.findData(mode)))
+        combo.blockSignals(False)
+        enabled = self.dock.chkUseOsmTrails
+        enabled.blockSignals(True)
+        enabled.setChecked(project.readBoolEntry('GeoLichen', 'use_osm_trails', True)[0])
+        enabled.blockSignals(False)
+        endpoint = (project.readEntry('GeoLichen', 'osm_endpoint', '')[0]
+                    or QSettings().value('geolichen/osm_endpoint', DEFAULT_ENDPOINT))
+        if endpoint not in dict((url, label) for label, url in DRESEL_REGIONS):
+            endpoint = DEFAULT_ENDPOINT
+        combo = self.dock.cmbOsmRegion
+        combo.blockSignals(True)
+        combo.setCurrentIndex(combo.findData(endpoint))
+        combo.blockSignals(False)
+        self._set_osm_endpoint(endpoint)
+        self._update_osm_visibility()
+        self._update_online_area_info()
+
+    def _osm_trail_mode_changed(self, *args):
+        project = QgsProject.instance()
+        project.writeEntry('GeoLichen', 'osm_trail_mode', self.dock.cmbOsmTrailMode.currentData())
+        project.writeEntryBool('GeoLichen', 'use_osm_trails', self.dock.chkUseOsmTrails.isChecked())
+        self._invalidate_candidate_results()
+        self._update_osm_visibility()
+        self._update_online_area_info()
+        self._prepare_buffer_trails()
+
+    def _set_osm_endpoint(self, endpoint):
+        self.osm_trail_service.endpoint = endpoint
+        self.osm_trail_service.endpoints = (endpoint,)
+        resolver = self.initial_boundary_service.osm_search_geometry_service
+        resolver.endpoint, resolver.endpoints = endpoint, (endpoint,)
+
+    def _osm_region_changed(self, *args):
+        endpoint = self.dock.cmbOsmRegion.currentData()
+        if endpoint not in dict((url, label) for label, url in DRESEL_REGIONS):
+            return
+        self._set_osm_endpoint(endpoint)
+        QSettings().setValue('geolichen/osm_endpoint', endpoint)
+        QgsProject.instance().writeEntry('GeoLichen', 'osm_endpoint', endpoint)
+        self._invalidate_candidate_results()
+        self._update_osm_coverage()
+        self._prepare_buffer_trails()
+
+    def _dem_mode_changed(self, *args):
+        mode = self.dock.cmbDemMode.currentData()
+        if mode not in ('local', 'automatic', 'manual'):
+            return
+        QSettings().setValue('geolichen/dem_mode', mode)
+        QgsProject.instance().writeEntry('GeoLichen', 'dem_mode', mode)
+        self._tinitaly_layer = None
+        self._stop_dem_area_capture()
+        self._invalidate_candidate_results(clear_osm=False)
+
+    def _register_tinitaly_layer(self, path, manual=False):
+        project = QgsProject.instance()
+        path = str(Path(path).resolve())
+        for layer in project.mapLayers().values():
+            if self._layer_is_raster(layer) and layer.source() == path:
+                result = layer
+                break
+        else:
+            result = QgsRasterLayer(path, 'TINItaly DEM 10 m — ' + Path(path).stem[:18], 'gdal')
+            if not result.isValid():
+                raise ValueError('Impossibile caricare il DEM TINItaly.')
+            result.setCustomProperty('geolichen/tinitaly_dem', True)
+            result.setCustomProperty('geolichen/attribution', TinitalyDemService.ATTRIBUTION)
+            project.addMapLayer(result)
+        if manual:
+            result.setCustomProperty('geolichen/tinitaly_manual', True)
+            for i in range(self.dock.lstDemLayers.count()):
+                item = self.dock.lstDemLayers.item(i)
+                if item.text() == result.name():
+                    item.setCheckState(Qt.CheckState.Checked)
+        # Keep numeric DEMs available for sampling without painting their
+        # rectangular footprint over the working map, even before confirmation.
+        if result.customProperty('geolichen/tinitaly_dem', False):
+            node = project.layerTreeRoot().findLayer(result.id())
+            if node is not None:
+                node.setItemVisibilityChecked(False)
+        self._tinitaly_layer = result
+        return result
+
+    def _hide_tinitaly_after_confirmation(self):
+        """Hide only plugin-managed raster footprints; keep files and sampling."""
+        root = QgsProject.instance().layerTreeRoot()
+        for layer in QgsProject.instance().mapLayers().values():
+            if self._layer_is_raster(layer) and layer.customProperty('geolichen/tinitaly_dem', False):
+                node = root.findLayer(layer.id())
+                if node is not None:
+                    node.setItemVisibilityChecked(False)
+        self._stop_dem_area_capture()
+        self.iface.mapCanvas().refresh()
+
+    def _fetch_tinitaly(self, geometry, crs, padding):
+        if self._preparing_online_area or self._dem_download_busy or self._fitoclimate_download_busy:
+            raise InterruptedError('Un’acquisizione online è già in corso.')
+        self._dem_download_busy = True
+        self._dem_download_cancelled = False
+        cancel_label = 'Stop sequenza' if self._batch_can_stop() else 'Annulla'
+        progress = QProgressDialog('Preparazione DEM TINItaly…', cancel_label, 0, 100, self.iface.mainWindow())
+        progress.setWindowTitle('GeoLichen — DEM TINItaly')
+        progress.canceled.connect(self._batch_cancel_download)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(350)
+        states = []
+        for name in ('btnAnalyze', 'btnAutomaticPoint', 'btnHabitatSuitability',
+                     'btnUseLocalityCentroid', 'btnManualPoint', 'btnManualLine',
+                     'btnReuseConfirmedPoint', 'btnDownloadDemArea', 'cmbDemMode',
+                     'btnDownloadFitoclimateArea', 'cmbFitoclimateMode', 'btnClearDownloadCache'):
+            widget = getattr(self.dock, name, None)
+            if widget is not None:
+                states.append((widget, not widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled)))
+                widget.setEnabled(False)
+        measure = (self.performance_service.measure if self.performance_service is not None
+                   else lambda name: nullcontext({}))
+        def update(value, message):
+            if not sip.isdeleted(progress):
+                progress.setLabelText(message)
+                progress.setValue(value)
+        def cancelled():
+            return self._dem_download_cancelled or sip.isdeleted(progress) or progress.wasCanceled()
+        try:
+            with measure('download_dem_tinitaly') as timing:
+                if self.dock.cmbDemMode.currentData() == 'automatic':
+                    result = self.tinitaly_dem_service.fetch_official(geometry, crs, progress=update, cancelled=cancelled)
+                else:
+                    result = self.tinitaly_dem_service.fetch(geometry, crs, padding=padding,
+                                                            progress=update, cancelled=cancelled)
+                timing.update(from_cache=result['from_cache'])
+            return result
+        finally:
+            self._dem_download_busy = False
+            if not sip.isdeleted(progress):
+                progress.hide()
+                progress.deleteLater()
+            for widget, enabled in states:
+                if not sip.isdeleted(widget):
+                    widget.setEnabled(enabled)
+
+    def _ensure_tinitaly_dem(self, geometry):
+        mode = self.dock.cmbDemMode.currentData()
+        if mode not in ('automatic', 'manual'):
+            return True
+        key = self._analysis_record_key
+        geometry_key = bytes(geometry.asWkb()) if geometry is not None else None
+        self._tinitaly_layer = None
+        self._online_area_download_errors.pop('dem', None)
+        self.dock.btnPrintDownloadError.setEnabled(bool(self._online_area_download_errors))
+        try:
+            if mode == 'automatic':
+                result = self._fetch_tinitaly(geometry, QgsCoordinateReferenceSystem('EPSG:4326'), 0.1)
+                if self._dem_download_cancelled or sip.isdeleted(self.dock):
+                    return False
+                feature = self._selected_feature()
+                layer = self._valid_input_or_active_layer()
+                if (key != self._analysis_record_key or layer is None or feature is None
+                        or key != (layer.id(), feature.id()) or self.search_extent is None
+                        or bytes(self.search_extent.asWkb()) != geometry_key):
+                    raise InterruptedError('Record o area cambiati durante il download: riesegui l’analisi.')
+                path = result['path']
+                label = 'riutilizzato dal disco' if result['from_cache'] else 'scaricato'
+            else:
+                path = (QgsProject.instance().readEntry('GeoLichen', 'manual_dem_path', '')[0]
+                        or QSettings().value('geolichen/manual_dem_path', ''))
+                if not path or not Path(path).is_file():
+                    raise ValueError('Seleziona un GeoTIFF TINItaly già conservato nella configurazione DEM.')
+                required = self.tinitaly_dem_service.extent(geometry, QgsCoordinateReferenceSystem('EPSG:4326'))
+                self.tinitaly_dem_service.validate(path, required)
+                label = 'manuale disponibile sul disco'
+            self._register_tinitaly_layer(path, manual=(mode == 'manual'))
+            self.dock.lblDemInfo.setText('DEM TINItaly ' + label + '. Quote numeriche a 10 m. '
+                                         'I DEM locali selezionati mantengono la priorità. © INGV, CC BY 4.0.')
+            return True
+        except (OSError, ValueError, RuntimeError, InterruptedError) as exc:
+            if not sip.isdeleted(self.dock):
+                if mode == 'automatic' and not isinstance(exc, InterruptedError):
+                    self._online_area_download_errors['dem'] = str(exc)
+                    self.dock.btnPrintDownloadError.setEnabled(True)
+                    if geometry is not None:
+                        wgs84 = QgsCoordinateReferenceSystem('EPSG:4326')
+                        project = QgsProject.instance()
+                        for raster in self._selected_dem_layers():
+                            try:
+                                extent = QgsCoordinateTransform(wgs84, raster.crs(), project).transformBoundingBox(
+                                    geometry.boundingBox())
+                            except RuntimeError:
+                                continue
+                            if raster.extent().contains(extent):
+                                self.dock.lblDemInfo.setText('TINItaly non disponibile. Uso i DEM locali selezionati.')
+                                return True
+                self.dock.lblDemInfo.setText('DEM TINItaly non pronto: ' + str(exc))
+                self._warn('DEM TINItaly: ' + str(exc) + '\nNessun punto è stato confermato. '
+                           'Per usare soltanto i tuoi raster scegli «DEM locali già caricati».')
+            return False
+
+    def _stop_dem_area_capture(self):
+        tool = getattr(self, '_dem_area_tool', None)
+        if tool is not None:
+            self._dem_area_tool = None
+            canvas = self.iface.mapCanvas()
+            if canvas.mapTool() is tool:
+                previous = getattr(self, '_dem_previous_tool', None)
+                if previous is not None and not sip.isdeleted(previous):
+                    canvas.setMapTool(previous)
+                else:
+                    canvas.unsetMapTool(tool)
+            tool.clear()
+            tool.deleteLater()
+
+    def _start_dem_area_capture(self):
+        if self._dem_download_busy:
+            return
+        self._cancel_active_manual_capture(restore_previous=True)
+        self.stop_confirm_point_capture()
+        self._stop_dem_area_capture()
+        canvas = self.iface.mapCanvas()
+        self._dem_previous_tool = canvas.mapTool()
+        self._dem_area_crs = QgsCoordinateReferenceSystem(canvas.mapSettings().destinationCrs())
+        tool = DemAreaMapTool(canvas)
+        self._dem_area_tool = tool
+        tool.areaSelected.connect(self._download_manual_dem_area)
+        tool.cancelled.connect(self._stop_dem_area_capture)
+        canvas.setMapTool(tool)
+        self.dock.set_status('Trascina un rettangolo per l’area DEM da conservare. Esc o clic destro per annullare.')
+
+    def _download_manual_dem_area(self, geometry):
+        crs = self._dem_area_crs
+        self._stop_dem_area_capture()
+        try:
+            box = self.tinitaly_dem_service.extent(geometry, crs)
+            megabytes = box.area() / 100.0 * 4.0 / 1_000_000
+            answer = QMessageBox.question(self.iface.mainWindow(), 'Scarica area DEM TINItaly',
+                f'Area selezionata: {box.area() / 1_000_000:.2f} km². '
+                f'Dati numerici non compressi: circa {megabytes:.1f} MB.\n'
+                'Il download può richiedere tempo. Le porzioni già archiviate vengono riutilizzate. Procedere?',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            destination, _ = QFileDialog.getSaveFileName(self.iface.mainWindow(), 'Conserva DEM TINItaly',
+                'TINItaly_DEM.tif', 'GeoTIFF (*.tif)')
+            if not destination:
+                return
+            if not destination.lower().endswith(('.tif', '.tiff')):
+                destination += '.tif'
+            result = self._fetch_tinitaly(geometry, crs, 0.0)
+            if self._dem_download_cancelled or sip.isdeleted(self.dock):
+                return
+            path = self.tinitaly_dem_service.export(result, destination)
+            QgsProject.instance().writeEntry('GeoLichen', 'manual_dem_path', path)
+            QSettings().setValue('geolichen/manual_dem_path', path)
+            self._register_tinitaly_layer(path, manual=True)
+            self._invalidate_candidate_results(clear_osm=False)
+            self.dock.lblDemInfo.setText('DEM manuale conservato in: ' + path + ' · © INGV, CC BY 4.0')
+        except (OSError, ValueError, RuntimeError, InterruptedError) as exc:
+            self._warn('Download DEM non completato: ' + str(exc))
+
     def _selected_dem_layers(self):
         layers = []
         try:
@@ -1110,14 +2748,18 @@ class PluginController:
                     item = self.dock.lstDemLayers.item(i)
                     if item and item.checkState() == Qt.CheckState.Checked:
                         layer = self._raster_layer_by_name(item.text())
-                        if layer is not None and layer not in layers:
+                        if (layer is not None and layer not in layers
+                                and layer.customProperty('geolichen/area_role', '') != 'dem'):
                             layers.append(layer)
         except Exception:
             pass
         if not layers and hasattr(self.dock, "cmbDemLayer"):
             layer = self._raster_layer_by_name(self.dock.cmbDemLayer.currentText())
-            if layer is not None:
+            if layer is not None and layer.customProperty('geolichen/area_role', '') != 'dem':
                 layers.append(layer)
+        downloaded = getattr(self, '_tinitaly_layer', None)
+        if downloaded is not None and not sip.isdeleted(downloaded) and downloaded.isValid() and downloaded not in layers:
+            layers.append(downloaded)
         return layers
 
     def _sample_dem_layer_at_point(self, dem_layer, point, point_crs, band=1):
@@ -1220,30 +2862,206 @@ class PluginController:
         layers = QgsProject.instance().mapLayersByName(name)
         return layers[0] if layers else None
 
+    def _environment_specs(self):
+        return {role: (getattr(self.dock, 'cmb' + prefix + 'Layer'),
+                       getattr(self.dock, 'cmb' + prefix + 'Field'))
+                for role, prefix in (('geology', 'Geology'), ('soil', 'Soil'),
+                                     ('trees', 'Trees'))}
+
+    def _selected_environment_layer(self, role):
+        combo, _ = self._environment_specs()[role]
+        if combo.currentData():
+            return QgsProject.instance().mapLayer(combo.currentData())
+        layers = QgsProject.instance().mapLayersByName(combo.currentText()) if combo.currentText() else []
+        return layers[0] if len(layers) == 1 else None
+
+    def _environment_input(self, role):
+        local = self._selected_environment_layer(role)
+        _, field = self._environment_specs()[role]
+        if (local is not None and local.isValid()
+                and (role != 'geology' or not local.customProperty('geolichen/offline_geolithology', False)
+                     or self.search_extent is None or self._local_map_covers_box(local, self.search_extent))):
+            return local, field.currentText() or None
+        if role == 'geology':
+            try:
+                prepared = self.area_data_service.require(role, self.search_extent)
+            except ValueError:
+                pass
+            else:
+                return prepared, GeolithologyService.FIELD
+            archived = self.geolithology_service.cached(self.search_extent)
+            if archived is not None:
+                return archived, GeolithologyService.FIELD
+        path = QgsProject.instance().readEntry('GeoLichen', 'environment_archive', '')[0]
+        if path and role in ('geology', 'soil'):
+            try:
+                layer = self.area_data_service.environment_archive_layer(path, role)
+            except (OSError, ValueError, RuntimeError):
+                return None, None
+            default_field = AreaDataService.ARCHIVE_LAYERS[role][2][0]
+            saved = self._environment_saved_field(layer, role)
+            return layer, (saved['field'] if saved and saved['field'] in layer.fields().names() else default_field)
+        return None, None
+
+    def _geology_analysis_notice(self, layer, field, env):
+        if layer is not None and field:
+            notice = f'Litologia da «{layer.name()}», campo {field}.'
+            if not (env.get('rock_type') or env.get('rock_raw')):
+                notice += ' Nessun valore litologico rilevato nel candidato.'
+            return notice
+        if self.dock.chkAreaGeology.isChecked():
+            try:
+                self.area_data_service.require('geology', self.search_extent)
+            except ValueError as exc:
+                return f'Carta geolitologica non usata. {exc}'
+        return ''
+
+    @staticmethod
+    def _environment_saved_field(layer, role):
+        try:
+            saved = json.loads(str(layer.customProperty('geolichen/environment_field/' + role, '{}')))
+            return saved if isinstance(saved, dict) and isinstance(saved.get('field'), str) else None
+        except (ValueError, TypeError):
+            return None
+
+    def _environment_info(self, role, text):
+        label = self.dock.environmentFieldInfo[role]
+        label.setText(text)
+        label.setVisible(bool(text))
+
+    def _store_environment_field(self, layer, role, field, origin):
+        value = json.dumps({'field': field, 'origin': origin,
+                            'dictionary_version': self.environment_field_mapper.VERSION,
+                            'schema': self.environment_field_mapper.schema(layer)})
+        key = 'geolichen/environment_field/' + role
+        if layer.customProperty(key, '') != value:
+            layer.setCustomProperty(key, value)
+            QgsProject.instance().setDirty(True)
+
+    def _environment_layer_changed(self, role):
+        layer_combo, field_combo = self._environment_specs()[role]
+        previous = self._environment_field_bindings.get(role, {}).get('layer_id')
+        layer = self._selected_environment_layer(role)
+        QgsProject.instance().writeEntry('GeoLichen', 'environment_layer/' + role,
+                                         layer.id() if layer is not None else '')
+        self._update_fields_for_layer(layer_combo, field_combo)
+        if previous != (layer.id() if layer is not None else None):
+            self._environment_inputs_changed()
+        if role == 'geology':
+            self._update_online_area_info()
+
+    def _environment_inputs_changed(self):
+        if self.current_suitability_result is not None or self.current_environment_result is not None:
+            self.current_environment_result = None
+            self._invalidate_candidate_results()
+            self.dock.set_status('Campi ambientali modificati: riesegui l’analisi prima di confermare un punto.')
+
+    def _environment_field_chosen(self, role, field):
+        layer = self._selected_environment_layer(role)
+        if not self._layer_supports_fields(layer):
+            return
+        if field and field not in layer.fields().names():
+            return
+        previous = self._environment_field_bindings.get(role, {}).get('field')
+        self._store_environment_field(layer, role, field, 'manual')
+        self._environment_field_bindings[role] = {'layer_id': layer.id(), 'field': field,
+                                                 'pending': not bool(field)}
+        self._environment_info(role, 'Scelta manuale: ' + field if field else
+                               'Scegli un campo oppure rimuovi il layer da questa configurazione.')
+        if previous != field:
+            self._environment_inputs_changed()
+
+    def restore_environment_session_state(self, state):
+        # Existing project settings win. Migrate legacy dock-only selections
+        # only when this project has no saved configuration for that role.
+        for role, (layer_combo, field_combo) in self._environment_specs().items():
+            _, exists = QgsProject.instance().readEntry('GeoLichen', 'environment_layer/' + role, '')
+            if exists:
+                continue
+            prefix = {'geology': 'Geology', 'soil': 'Soil', 'trees': 'Trees'}[role]
+            kind, selected = state.get('cmb' + prefix + 'Layer', ('source', ''))
+            index = layer_combo.findData(selected) if kind == 'source' else layer_combo.findText(selected)
+            if index <= 0:
+                continue
+            layer_combo.setCurrentIndex(index)
+            field = state.get('cmb' + prefix + 'Field', ('combo', ''))[1]
+            if field and field_combo.findText(field) >= 0:
+                field_combo.setCurrentIndex(field_combo.findText(field))
+                self._environment_field_chosen(role, field)
+
     def _update_fields_for_layer(self, layer_combo, field_combo):
         if self.dock is None or sip.isdeleted(self.dock):
             return
         if sip.isdeleted(layer_combo) or sip.isdeleted(field_combo):
             return
-        layer = self._layer_by_name(layer_combo.currentText())
-        field_names = [f.name() for f in layer.fields()] if self._layer_supports_fields(layer) else []
-        self.dock.populate_field_combo(field_combo, field_names)
-        if field_names and field_combo.currentText() == '':
-            if field_combo is self.dock.cmbSoilField:
-                preferred = ['ph', 'ph_h2o', 'ph_water', 'ph_cacl2', 'ph_kcl',
-                             'reazione', 'reaction', 'soil_ph', 'acidita',
-                             'soil_type', 'suolo', 'description', 'descrizione']
-            elif field_combo is self.dock.cmbGeologyField:
-                preferred = list(self.environment_overlay_service.GEOLOGY_FIELD_HINTS)
+        role = next((key for key, pair in self._environment_specs().items() if pair[1] is field_combo), None)
+        if role is None:
+            return
+        previous = self._environment_field_bindings.get(role)
+        layer = self._selected_environment_layer(role)
+        names = layer.fields().names() if self._layer_supports_fields(layer) else []
+        field_combo.blockSignals(True)
+        try:
+            field_combo.clear(); field_combo.addItem(''); field_combo.addItems(names)
+            if not self._layer_supports_fields(layer):
+                self._environment_field_bindings.pop(role, None)
+                self._environment_info(role, '')
+                return
+            saved = self._environment_saved_field(layer, role)
+            if saved and saved.get('origin') == 'manual':
+                if saved['field'] in names:
+                    field_combo.setCurrentIndex(field_combo.findText(saved['field']))
+                    self._environment_info(role, 'Scelta salvata: ' + saved['field'])
+                    pending = False
+                else:
+                    self._environment_info(role, 'Campo salvato assente o vuoto: scegli un campo per confermare.')
+                    pending = True
+            elif (saved and saved['field'] in names
+                  and saved.get('dictionary_version') == self.environment_field_mapper.VERSION
+                  and saved.get('schema') == self.environment_field_mapper.schema(layer)):
+                field_combo.setCurrentIndex(field_combo.findText(saved['field']))
+                self._environment_info(role, 'Riconosciuto automaticamente: ' + saved['field'])
+                pending = False
             else:
-                preferred = ['tipo', 'type', 'nome', 'name', 'descrizione', 'description', 'vegetation_belt']
-            name_map = {name.lower(): name for name in field_names}
-            for p in preferred:
-                idx = field_combo.findText(name_map.get(p.lower(), ''))
-                if idx >= 0:
-                    if field_combo.itemText(idx):
-                        field_combo.setCurrentIndex(idx)
-                        break
+                suggestion = self.environment_field_mapper.suggest(layer, role)
+                pending = suggestion.status != 'automatic'
+                if not pending:
+                    field_combo.setCurrentIndex(field_combo.findText(suggestion.field))
+                    self._store_environment_field(layer, role, suggestion.field, 'automatic')
+                    self._environment_info(role, 'Riconosciuto automaticamente: ' + suggestion.field
+                                           + ' (' + suggestion.reason + '). Puoi modificarlo.')
+                elif suggestion.candidates:
+                    choices = ', '.join(item['name'] for item in suggestion.candidates[:5])
+                    self._environment_info(role, 'Da confermare: ' + choices + '. Scegli il campo dal menu.')
+                    for item in suggestion.candidates:
+                        field_combo.setItemData(field_combo.findText(item['name']),
+                                                item['reason'], Qt.ItemDataRole.ToolTipRole)
+                else:
+                    self._environment_info(role, suggestion.reason)
+            self._environment_field_bindings[role] = {
+                'layer_id': layer.id(), 'field': field_combo.currentText(), 'pending': pending}
+        finally:
+            field_combo.blockSignals(False)
+            if previous != self._environment_field_bindings.get(role):
+                self._environment_inputs_changed()
+
+    def _require_environment_fields(self, roles=None):
+        pending = []
+        titles = {'geology': 'Geologia', 'soil': 'Suolo', 'trees': 'Alberi/Boschi'}
+        for role in roles or self._environment_specs():
+            layer = self._selected_environment_layer(role)
+            binding = self._environment_field_bindings.get(role)
+            if layer is not None and binding and binding['pending']:
+                pending.append(titles[role])
+        if pending:
+            self._invalidate_candidate_results()
+            self.current_environment_result = None
+            self.dock.configurationSection.setExpanded(True)
+            self.dock.localInputsSection.setExpanded(True)
+            self._warn('Conferma i campi dei layer in Configurazione: ' + ', '.join(pending)
+                       + '. Scegli un campo oppure rimuovi il layer. Nessuna scelta ambigua è stata usata.')
+            return False
+        return True
 
     def _selected_feature(self):
         layer = self._valid_input_or_active_layer()
@@ -1261,11 +3079,14 @@ class PluginController:
         self.last_feature = feature
         return feature
 
-    def _require_current_analysis_record(self):
+    def _matches_analysis_record(self):
         layer = self._valid_input_or_active_layer()
         feature = self._selected_feature()
         key = (layer.id(), feature.id()) if layer is not None and feature is not None else None
-        if key is None or key != self._analysis_record_key:
+        return key is not None and key == self._analysis_record_key
+
+    def _require_current_analysis_record(self):
+        if not self._matches_analysis_record():
             self._warn('La tabella o la riga selezionata è cambiata. Analizza il record selezionato '
                        'o crea il suo buffer prima di usare i risultati ecologici.')
             return False
@@ -1285,7 +3106,9 @@ class PluginController:
                        'Seleziona una sola riga nella tabella indicata in «Tabella record».')
 
     def create_group_lito(self):
-        geology_layer = self._layer_by_name(self.dock.cmbGeologyLayer.currentText())
+        if not self._require_environment_fields(('geology',)):
+            return
+        geology_layer = self._selected_environment_layer('geology')
         if not geology_layer:
             self._warn('Seleziona prima il layer geologico.')
             return
@@ -1354,6 +3177,9 @@ class PluginController:
         )
 
     def analyze_selected_record(self):
+        if self._preparing_online_area or self._preparing_buffer_trails:
+            self.dock.set_status('Attendi la preparazione dei layer dell’area di interesse.')
+            return
         token = None
         status = "ok"
         if self.performance_service is not None:
@@ -1379,6 +3205,8 @@ class PluginController:
                     pass
 
     def _analyze_selected_record_impl(self):
+        if not self._require_environment_fields(('geology', 'soil', 'trees')):
+            return
         # L'analisi automatica è mutuamente esclusiva con gli strumenti manuali.
         # Se la linea/punto sono stati attivati per errore, vengono annullati
         # prima di iniziare geocoding e pipeline automatica.
@@ -1424,34 +3252,53 @@ class PluginController:
         scientific_name = self._get_attr(feature, self.mapping.scientific_name)
 
         try:
-            endpoint = self.dock.txtGeocoderUrl.text().strip()
-            self.geocoding_service.set_endpoint(endpoint)
-            self.geocoding_service.auto_expand = self.dock.chkAutoExpandSearchArea.isChecked()
-            QSettings().setValue('geolichen/photon_endpoint', endpoint)
-        except ValueError as exc:
+            self._configure_locality_search()
+        except (ValueError, RuntimeError) as exc:
             self._warn(str(exc))
             return
-        # GeoLichen 2.5: area di ricerca persistente.
-        # L'utente la sceglie una volta e resta valida finché non la cambia.
-        try:
-            if hasattr(self.dock, "chkLimitSearchArea") and not self.dock.chkLimitSearchArea.isChecked():
-                self.geocoding_service.set_bbox(None)
-            else:
-                bbox_vals = self._current_search_area_bbox()
-                if bbox_vals:
-                    self.geocoding_service.set_bbox(tuple(bbox_vals))
-            self._save_search_area_settings()
-        except Exception:
-            pass
 
         # FASE 5.5b: crea e conserva un unico contesto della località.
         # In questa sottofase parser e geocoder ricevono ancora i valori originali,
         # così il comportamento operativo resta identico alla 5.5a.
         self._create_locality_context(municipality, locality)
 
-        locality_parse_result = self.locality_parser_service.parse(
-            locality_context=self.current_locality_context,
+        from ..core.locality_names import locality_kind, normalize_name
+        from ..core.south_tyrol_toponyms import localize_south_tyrol, provincial_candidates
+        from ..models.locality_parse_result_model import LocalityReference
+        from ..services.herbarium_transcription_service import (
+            PROFILE as HERBARIUM_PROFILE, administrative_context, route_references, search_references,
         )
+        area = self._get_attr(feature, 'Area cartellino') or ''
+        herbarium_row = self._get_attr(feature, 'gl_profilo_import') == HERBARIUM_PROFILE
+        localized, bilingual_names, matches = localize_south_tyrol(locality or '', area) if herbarium_row else (
+            locality or '', (), (),
+        )
+        locality_parse_result = self.locality_parser_service.parse(
+            locality_text=localized or None, locality_context=self.current_locality_context)
+        if herbarium_row:
+            if bilingual_names and not area:
+                area = 'Alto Adige'
+            province, region = administrative_context(locality or '', area)
+            locality_parse_result.administrative_hint = province or region
+            locality_parse_result.catalogue_candidates = provincial_candidates(matches)
+            existing = {reference.normalized_name for reference in locality_parse_result.references}
+            route = route_references(localized)
+            if route:
+                # The endpoints are search references. Keep the whole route
+                # for the operator and avoid geocoding it as a place name.
+                locality_parse_result.references = [
+                    reference for reference in locality_parse_result.references
+                    if reference.relation != 'between' and reference.ref_type != 'trail'
+                ]
+            hints = search_references(localized)
+            for hint in dict.fromkeys(hints if route else (*bilingual_names, *hints)):
+                normalized = normalize_name(hint)
+                if route or normalized not in existing:
+                    locality_parse_result.references.append(
+                        LocalityReference(locality_kind(hint), hint, normalized,
+                                          'between' if route else 'reference',
+                                          0.99 if hint in bilingual_names else 0.98 if route else 0.97))
+                    existing.add(normalized)
         self.current_locality_parse_result = locality_parse_result
         self.current_locality_text = locality or ""
         # FASE 6: prima classificazione basata su cartellino e parser.
@@ -1469,7 +3316,27 @@ class PluginController:
             locality_context=self.current_locality_context,
         )
         # Even an empty/failed lookup can be refined by editing the name.
-        result = self._select_geocoding_candidate_if_needed(result)
+        if self._batch_dialog_active:
+            from ..services.specimen_batch_service import choose_locality
+            from ..services.specimen_table_service import MANUAL_REVIEW_DETAIL
+            self._batch_checkpoint()
+            proposals = result
+            result, reason = choose_locality(proposals, localized, municipality, area,
+                                             cache_only=self.geocoding_service.cache_only)
+            if result is None and self._batch_dialog.review_localities.isChecked():
+                hints = bilingual_names or search_references(localized)
+                result = self._select_geocoding_candidate_if_needed(
+                    proposals, allow_interactive_search=True,
+                    query_hint=hints[0] if hints else '',
+                    allow_buffer=not route_references(localized))
+                if result is not None:
+                    self._batch_checkpoint()
+            if result is None:
+                self._batch_message = MANUAL_REVIEW_DETAIL if self._batch_dialog.manual_requested else reason
+        elif bilingual_names:
+            result = self._select_geocoding_candidate_if_needed(result, query_hint=bilingual_names[0])
+        else:
+            result = self._select_geocoding_candidate_if_needed(result)
         if result is None:
             self.current_geocoding_result = None
             self.original_locality_extent = None
@@ -1527,6 +3394,17 @@ class PluginController:
         self.current_resolved_locality = extent_result.get("resolved_locality")
         documented_boundary = extent_result.get("documented_extent")
         boundary = extent_result.get("search_extent")
+        buffered_dem = self.dock.cmbDemMode.currentData() == 'automatic'
+        if buffered_dem and boundary is not None and not boundary.isEmpty():
+            self.search_extent = QgsGeometry(boundary)
+            self.current_boundary = QgsGeometry(boundary)
+            self.original_locality_extent = QgsGeometry(documented_boundary) if documented_boundary is not None else None
+            self._sync_locality_extents(original_locality_extent=self.original_locality_extent,
+                                        search_extent=self.search_extent)
+            self._zoom_to_geometry(boundary)
+            self._show_boundary_highlight(boundary)
+            if not self._ensure_tinitaly_dem(self.search_extent):
+                return False
 
         # FASE 13D.3: per le località montane tenta la ricostruzione DEM e,
         # soltanto dopo validazione/decisione positiva, sostituisce la sola
@@ -1541,21 +3419,21 @@ class PluginController:
         boundary = self._maybe_expand_mountain_boundary_for_record_altitude(
             boundary, feature, ref_type
         )
-        if self.current_resolved_locality is not None and boundary is not None:
-            changed = False
+        changed = False
+        if boundary is not None:
             try:
                 changed = boundary_before_altitude is None or not boundary.equals(boundary_before_altitude)
             except Exception:
                 changed = True
-            if changed:
-                self.current_resolved_locality.search_geometry.replace_geometry(
-                    QgsGeometry(boundary),
-                    reason="Espansione operativa guidata dalla quota del record",
-                )
-                self.current_resolved_locality.search_geometry.record_expansion(
-                    "record_altitude",
-                    reference_type=ref_type,
-                )
+        if changed and self.current_resolved_locality is not None:
+            self.current_resolved_locality.search_geometry.replace_geometry(
+                QgsGeometry(boundary),
+                reason="Espansione operativa guidata dalla quota del record",
+            )
+            self.current_resolved_locality.search_geometry.record_expansion(
+                "record_altitude",
+                reference_type=ref_type,
+            )
 
         # Congela esclusivamente la geometria sostenuta dalla fonte geografica.
         self.original_locality_extent = (
@@ -1568,29 +3446,27 @@ class PluginController:
             original_locality_extent=self.original_locality_extent,
             search_extent=self.search_extent,
         )
+        if buffered_dem and changed and not self.search_extent.isEmpty():
+            self.current_boundary = QgsGeometry(self.search_extent)
+            self._zoom_to_geometry(self.current_boundary)
+            self._show_boundary_highlight(self.current_boundary)
+            if not self._ensure_tinitaly_dem(self.search_extent):
+                return False
 
-        geology_layer = self._layer_by_name(self.dock.cmbGeologyLayer.currentText())
-        soil_layer = self._layer_by_name(self.dock.cmbSoilLayer.currentText())
-        trees_layer = self._layer_by_name(self.dock.cmbTreesLayer.currentText())
-        geology_field = self.dock.cmbGeologyField.currentText() or None
-        soil_field = self.dock.cmbSoilField.currentText() or None
-        trees_field = self.dock.cmbTreesField.currentText() or None
+        if self._buffer_trail_signature() is not None:
+            self.current_boundary = QgsGeometry(self.search_extent)
+            self._zoom_to_geometry(self.current_boundary)
+            self._show_boundary_highlight(self.current_boundary)
+            self._prepare_buffer_trails()
+            if not self._require_current_analysis_record():
+                return False
+
+        geology_layer, geology_field = self._environment_input('geology')
+        soil_layer, soil_field = self._environment_input('soil')
+        trees_layer, trees_field = self._environment_input('trees')
 
         # FASE 1: prima record + litologia/suolo/alberi, come nel flusso originale.
-        record_constraints = self.record_constraints_service.extract_record_constraints(feature, self.mapping)
-        record_semantics = self.record_semantic_interpreter.interpret(record_constraints)
-        record_constraints.update(record_semantics)
-        record_metadata = list(record_constraints.get("constraint_metadata") or [])
-        # Le inferenze semantiche derivate dal testo restano tracciate come tali.
-        for _name in ["habitat", "humidity", "slope", "altitude_min", "altitude_max"]:
-            record_metadata = self.record_constraints_service.add_derived_constraint(
-                record_metadata, _name, record_semantics.get(_name),
-                source="record_semantic_interpreter",
-                affects_gbif_extent=False,
-                affects_gss=True,
-                evidence=record_semantics.get("semantic_details"),
-            )
-        record_constraints["constraint_metadata"] = record_metadata
+        record_constraints, record_semantics = self._interpret_ecological_record(feature)
 
         env_record = self.environment_overlay_service.apply(
             boundary_geom=boundary,
@@ -1623,104 +3499,12 @@ class PluginController:
             )
         self._sync_locality_extents(search_extent=self.search_extent)
 
-        taxon_for_italic = self._get_taxon_value(feature) or scientific_name
-        italic_profile = self.italic_service.fetch_profile(taxon_for_italic)
-        italic_profile = self._attach_record_context_to_profile(italic_profile, feature)
-        italic_profile = self._attach_record_altitude_to_profile(italic_profile, feature)
-        profile = self.record_semantic_interpreter.merge_record_and_italic(record_semantics, italic_profile)
-        # Propaga l'esito unico del Substrate Resolution Engine nel contesto del
-        # record. I servizi successivi non devono riclassificare il substrato.
-        for _key in (
-            'substrate_group', 'substrate_raw', 'substrate_source',
-            'substrate_locked', 'substrate_confidence',
-            'substrate_resolution_reason',
-        ):
-            if _key in profile:
-                record_constraints[_key] = profile.get(_key)
-
-        layer_decision = self.ecological_layer_decision_service.decide(profile, record_constraints)
-        profile['layer_decision'] = layer_decision
-
-        ecology_constraints = self.ecology_engine.compute_constraints(profile)
-        ecology_score_result = self.ecology_engine.compute_score(
-            profile,
-            self._build_ecology_env_from_record(record_constraints, env_record),
+        profile, italic_constraints = self._prepare_ecological_profile(
+            feature, self._get_taxon_value(feature) or scientific_name,
+            record_constraints, record_semantics, env_record, manual=False,
         )
-        profile['gis_constraints'] = ecology_constraints
-        profile['ecological_score'] = ecology_score_result.get('score')
-        profile['ecological_score_details'] = ecology_score_result.get('details', [])
+        layer_decision = profile['layer_decision']
 
-        self.dock.set_italic_profile(profile)
-        italic_constraints = self.record_constraints_service.extract_italic_constraints(profile)
-        for _key in (
-            'substrate_group', 'substrate_raw', 'substrate_source',
-            'substrate_locked', 'substrate_confidence',
-            'substrate_resolution_reason',
-        ):
-            if _key in profile:
-                italic_constraints[_key] = profile.get(_key)
-        italic_constraints['layer_decision'] = layer_decision
-        if layer_decision.get('soil_ph_preference'):
-            italic_constraints['soil_ph_preference'] = layer_decision.get('soil_ph_preference')
-
-        # Uniforma il comportamento non-saxicolo:
-        # - terricoli/muscicoli: usa inferenze suolo/pH
-        # - epifiti/lignicoli: usa inferenze alberi/boschi/forofita
-        soil_constraints = self.soil_service.infer_constraints(profile)
-        tree_constraint = self.tree_service.infer_tree_type(profile)
-
-        if ecology_constraints.get('rock_type'):
-            italic_constraints['rock_type'] = ecology_constraints.get('rock_type')
-        if ecology_constraints.get('substrate'):
-            italic_constraints['substrate'] = ecology_constraints.get('substrate')
-        if ecology_constraints.get('habitat'):
-            existing_h = italic_constraints.get('fallback_habitat') or []
-            italic_constraints['fallback_habitat'] = list(dict.fromkeys(existing_h + ecology_constraints.get('habitat')))
-            italic_constraints['habitat_classes'] = ecology_constraints.get('habitat')
-        if ecology_constraints.get('humidity'):
-            italic_constraints['humidity'] = ecology_constraints.get('humidity')
-        if ecology_constraints.get('slope'):
-            italic_constraints['slope'] = ecology_constraints.get('slope')
-        if ecology_constraints.get('altitude_min') is not None:
-            italic_constraints['altitude_min'] = ecology_constraints.get('altitude_min')
-        if ecology_constraints.get('altitude_max') is not None:
-            italic_constraints['altitude_max'] = ecology_constraints.get('altitude_max')
-
-        if soil_constraints.get('substrate'):
-            italic_constraints['substrate'] = soil_constraints.get('substrate')
-        if soil_constraints.get('rock_type') and not italic_constraints.get('rock_type'):
-            italic_constraints['rock_type'] = soil_constraints.get('rock_type')
-        if soil_constraints.get('soil_ph_preference'):
-            italic_constraints['soil_ph_preference'] = soil_constraints.get('soil_ph_preference')
-        if soil_constraints.get('fallback_substrata'):
-            existing = italic_constraints.get('fallback_substrata') or []
-            italic_constraints['fallback_substrata'] = list(dict.fromkeys(existing + soil_constraints.get('fallback_substrata')))
-        if soil_constraints.get('habitat_classes'):
-            existing_h = italic_constraints.get('fallback_habitat') or []
-            italic_constraints['fallback_habitat'] = list(dict.fromkeys(existing_h + soil_constraints.get('habitat_classes')))
-            italic_constraints['habitat_classes'] = soil_constraints.get('habitat_classes')
-
-        if tree_constraint:
-            italic_constraints['tree_type'] = tree_constraint
-
-        italic_metadata = list(italic_constraints.get("constraint_metadata") or [])
-        for _name, _source in [
-            ("soil_ph_preference", "soil_service"),
-            ("habitat_classes", "ecology_engine"),
-            ("humidity", "ecology_engine"),
-            ("slope", "ecology_engine"),
-            ("altitude_min", "ITALIC"),
-            ("altitude_max", "ITALIC"),
-        ]:
-            italic_metadata = self.record_constraints_service.add_derived_constraint(
-                italic_metadata, _name, italic_constraints.get(_name),
-                source=_source, affects_gbif_extent=False, affects_gss=True
-            )
-        self.current_constraint_metadata = self.record_constraints_service.merge_constraint_metadata(
-            record_metadata, italic_metadata
-        )
-        profile["constraint_metadata"] = list(self.current_constraint_metadata)
-        italic_constraints["constraint_metadata"] = italic_metadata
         # In modalità manuale la search extent coincide inizialmente con il
         # buffer disegnato. Il fallback impedisce che una sincronizzazione del
         # contesto possa lasciare passare una geometria None al secondo overlay.
@@ -2098,20 +3882,51 @@ class PluginController:
         except Exception as exc:
             self._warn(f"Copia del punto fallita: {exc}")
 
+    def _can_start_ecological_analysis(self, restart):
+        batch = self._batch_dialog
+        if batch is not None and not sip.isdeleted(batch) and batch.running:
+            return False
+        if getattr(self, '_automatic_point_running', False) or self._ecological_choice_running:
+            return False
+        if not self._candidate_dialog_busy:
+            return True
+        dialog = self._candidate_dialog
+        if dialog is not None and not sip.isdeleted(dialog) and not dialog.isModal():
+            self._analysis_after_candidate = restart
+            dialog.reject()
+        return False
+
+    def _resume_ecological_analysis(self):
+        restart = self._analysis_after_candidate
+        self._analysis_after_candidate = None
+        if restart is not None and not sip.isdeleted(self.dock):
+            restart()
+
     def start_ecological_point_selection(self):
-        """Rank once, then guide the manual pick without repeating analysis."""
-        if (getattr(self, '_automatic_point_running', False)
-                or self._ecological_choice_running or self._candidate_dialog_busy):
+        """Prepare the selected record, rank once and guide the manual pick."""
+        if not self._can_start_ecological_analysis(self.start_ecological_point_selection):
             return
         self.stop_confirm_point_capture()
         self._ecological_choice_running = True
         action_states = []
         try:
-            for name in ('btnHabitatSuitability', 'btnAutomaticPoint'):
+            for name in ('btnHabitatSuitability', 'btnAutomaticPoint', 'btnAnalyze',
+                         'btnUseLocalityCentroid', 'btnReuseConfirmedPoint',
+                         'btnManualPoint', 'btnManualLine', 'btnRedefineBuffer'):
                 button = getattr(self.dock, name, None)
                 if button is not None:
                     action_states.append((button, button.isEnabled()))
                     button.setEnabled(False)
+            layer = self._valid_input_or_active_layer()
+            feature = self._selected_feature()
+            if layer is None or feature is None:
+                self._warn_record_selection()
+                return
+            prepared = ((layer.id(), feature.id()) == self._analysis_record_key
+                        and self.search_extent is not None and not self.search_extent.isEmpty())
+            finishing_line = self.manual_line_tool is not None and len(self.manual_line_vertices) >= 2
+            if not prepared and not finishing_line and not self.analyze_selected_record():
+                return
             result = self.find_habitat_suitability_point()
             if result is None or result is not self.current_suitability_result:
                 return
@@ -2341,6 +4156,13 @@ class PluginController:
         key = (id(result), selected.get('grid_level'), selected.get('rank'), point.x(), point.y(), selected.get('score'))
         text = (f"Rank {selected.get('rank')} • Lat {point.y():.6f} • Lon {point.x():.6f} (WGS84)\n"
                 'Incertezza GeoLichen (R55–S65): ')
+        env = selected.get('env') or {}
+        climate = env.get('fitoclimate_label')
+        comparison = env.get('fitoclimate_italic')
+        if comparison:
+            text = 'Confronto con ITALIC: ' + comparison + '\n' + text
+        if climate:
+            text = 'Fitoclima: ' + climate + '\n' + text
         self._candidate_preview_pending = (result, selected, key, text)
         if key in self._candidate_preview_cache:
             self._candidate_preview_timer.stop()
@@ -2393,6 +4215,7 @@ class PluginController:
             return
 
         self._candidate_dialog_busy = True
+        dlg = None
         try:
             suitability = self.current_suitability_result or {}
             candidates = suitability.get("display_features") or suitability.get("features") or []
@@ -2471,7 +4294,14 @@ class PluginController:
             # i click sul canvas. Il QEventLoop locale mantiene invece il
             # flusso sincrono del controller senza bloccare la mappa.
             confirm_loop = QEventLoop()
-            dlg.finished.connect(confirm_loop.quit)
+            completed = False
+
+            def finish_confirmation(_result):
+                nonlocal completed
+                completed = True
+                confirm_loop.quit()
+
+            dlg.finished.connect(finish_confirmation)
             dlg.setWindowModality(Qt.WindowModality.NonModal)
             dlg.setModal(False)
             self._candidate_dialog = dlg
@@ -2479,7 +4309,8 @@ class PluginController:
                 dlg.show()
                 dlg.raise_()
                 dlg.activateWindow()
-                confirm_loop.exec()
+                if not completed:
+                    confirm_loop.exec()
             finally:
                 self._candidate_dialog = None
 
@@ -2529,8 +4360,12 @@ class PluginController:
             self._warn(f'Conferma punto fallita: {exc}')
         finally:
             self._candidate_dialog_busy = False
+            if dlg is not None and not sip.isdeleted(dlg):
+                dlg.deleteLater()
             if self.confirm_point_tool is None:
                 self._clear_confirm_snap_marker()
+            if self._analysis_after_candidate is not None:
+                QTimer.singleShot(0, self._resume_ecological_analysis)
 
     def _sample_dem_at_confirm_point(self, canvas_point, canvas_crs):
         sample = self._sample_first_valid_dem(canvas_point, canvas_crs)
@@ -2723,6 +4558,9 @@ class PluginController:
 
     def _write_confirmed_points_to_features(self, layer, features, vals, point_wgs84=None):
         """Write the source rows as one undoable edit, then mirror confirmed points."""
+        from ..services.specimen_batch_service import is_work_table
+        from ..services.specimen_table_service import DONE, MANUAL_REVIEW_DETAIL
+
         if layer is None or not features or any(feature is None or not feature.isValid() for feature in features):
             raise ValueError('Layer o righe non disponibili.')
         entries = [(vals.get(key), vals.get(value)) for key, value in (
@@ -2759,12 +4597,21 @@ class PluginController:
             raise ValueError('La tabella non è modificabile. Esportala in GeoPackage e usa la copia modificabile.')
         layer.beginEditCommand('GeoLichen: conferma punti')
         try:
+            batch_coordinates = (
+                vals.get('x_field') == 'longitude' and vals.get('y_field') == 'latitude'
+                and changes.get(layer.fields().indexOf('longitude')) is not None
+                and changes.get(layer.fields().indexOf('latitude')) is not None and is_work_table(layer)
+            )
             for feature in features:
                 if geometry is not None and not layer.changeGeometry(feature.id(), QgsGeometry(geometry)):
                     raise ValueError(f'Impossibile aggiornare la geometria della riga {feature.id()}.')
                 for index, value in changes.items():
                     if not layer.changeAttributeValue(feature.id(), index, value):
                         raise ValueError(f'Impossibile aggiornare la riga {feature.id()}.')
+                if batch_coordinates and feature['gl_dettaglio'] == MANUAL_REVIEW_DETAIL:
+                    for field_name, value in (('gl_stato', DONE), ('gl_dettaglio', 'Punto confermato manualmente.')):
+                        if not layer.changeAttributeValue(feature.id(), layer.fields().indexOf(field_name), value):
+                            raise ValueError(f'Impossibile aggiornare lo stato della riga {feature.id()}.')
             layer.endEditCommand()
             if started and not layer.commitChanges():
                 raise ValueError('Salvataggio fallito: ' + '; '.join(layer.commitErrors()))
@@ -2780,10 +4627,16 @@ class PluginController:
                     self._append_confirmed_result(layer, feature, vals, point_wgs84)
                 except Exception as exc:
                     raise ValueError(f'Tabella aggiornata; creazione del punto confermato fallita: {exc}')
+        self._hide_tinitaly_after_confirmation()
         layer.triggerRepaint()
         self.dock.set_status('Punto confermato e aggiunto al layer GeoLichen – Punti confermati.'
                              + (' Salva le modifiche della tabella per renderle permanenti.'
                                 if layer.isEditable() else ''))
+        batch = self._batch_dialog
+        if batch_coordinates and batch is not None and not sip.isdeleted(batch):
+            for feature in features:
+                if feature['gl_dettaglio'] == MANUAL_REVIEW_DETAIL:
+                    batch.manual_point_saved(layer, feature)
 
     def _estimate_current_boundary_radius_m(self):
         """Stima il raggio del boundary corrente. Fallback: Buffer manuale."""
@@ -2911,7 +4764,8 @@ class PluginController:
                 self.manual_search_center_wgs84 = QgsPointXY(center_wgs84_geom.asPoint())
             except Exception:
                 self.manual_search_center_wgs84 = None
-            self._analyze_manual_boundary(feature, new_boundary, radius_m)
+            if self._analyze_manual_boundary(feature, new_boundary, radius_m) is False:
+                return
             self.dock.set_status('Buffer ridefinito e pipeline ecologica riapplicata.')
 
         except Exception as exc:
@@ -2948,6 +4802,8 @@ class PluginController:
         tool, vertici e rubber band temporanei: non cancella una Search Geometry
         manuale già costruita.
         """
+        self._stop_fitoclimate_area_capture()
+        self._stop_online_area_capture()
         had_point = self.manual_point_tool is not None
         had_line = self.manual_line_tool is not None
         if had_point:
@@ -3236,7 +5092,10 @@ class PluginController:
         # Registra e applica il corridoio come vera Search Geometry.
         # ``offset_m`` è solo la semilarghezza laterale; la geometria completa
         # viene passata alla normale pipeline dei candidati.
-        self._analyze_manual_boundary(feature, boundary, offset_m)
+        if self._analyze_manual_boundary(feature, boundary, offset_m) is False:
+            return
+        if self._continue_batch_from_manual_geometry(feature):
+            return
 
         # A differenza del vecchio prototipo, la linea manuale entra subito
         # nell'analisi: non richiede un secondo click su
@@ -3457,7 +5316,8 @@ class PluginController:
             self.dock.set_status(
                 f'Buffer manuale creato ({radius_m:g} m). Avvio dell’analisi ecologica…'
             )
-            self._analyze_manual_boundary(feature, boundary, radius_m)
+            if self._analyze_manual_boundary(feature, boundary, radius_m):
+                self._continue_batch_from_manual_geometry(feature)
 
         except Exception as exc:
             self._cleanup_manual_point_capture()
@@ -3469,6 +5329,8 @@ class PluginController:
 
     def _analyze_manual_boundary(self, feature, boundary, radius_m):
         """Analisi completa usando un buffer manuale al posto del geocoding."""
+        if not self._require_environment_fields(('geology', 'soil', 'trees')):
+            return False
         layer = self._valid_input_or_active_layer()
         record_key = (layer.id(), feature.id()) if layer is not None else None
         if record_key != self._analysis_record_key:
@@ -3550,26 +5412,29 @@ class PluginController:
         except Exception:
             pass
 
-        geology_layer = self._layer_by_name(self.dock.cmbGeologyLayer.currentText())
-        soil_layer = self._layer_by_name(self.dock.cmbSoilLayer.currentText())
-        trees_layer = self._layer_by_name(self.dock.cmbTreesLayer.currentText())
-        geology_field = self.dock.cmbGeologyField.currentText() or None
-        soil_field = self.dock.cmbSoilField.currentText() or None
-        trees_field = self.dock.cmbTreesField.currentText() or None
+        # Acquire/check the DEM against the newly accepted manual geometry,
+        # before any ecological work. Keep this buffer visible on cancellation
+        # or failure, so it can be retried without redrawing or using old data.
+        self._zoom_to_geometry(self.current_boundary)
+        self._show_boundary_highlight(self.current_boundary)
+        self._prepare_buffer_trails()
+        if self._buffer_trail_signature() is not None and not self._require_current_analysis_record():
+            return False
+        if not self._ensure_tinitaly_dem(self.search_extent):
+            self.dock.set_status('Area manuale conservata; DEM non pronto. '
+                                 'Completa il DEM e riavvia l’analisi ecologica o il centroide.')
+            return False
 
-        record_constraints = self.record_constraints_service.extract_record_constraints(feature, self.mapping)
-        record_semantics = self.record_semantic_interpreter.interpret(record_constraints)
-        record_constraints.update(record_semantics)
-        record_metadata = list(record_constraints.get("constraint_metadata") or [])
-        for _name in ["habitat", "humidity", "slope", "altitude_min", "altitude_max"]:
-            record_metadata = self.record_constraints_service.add_derived_constraint(
-                record_metadata, _name, record_semantics.get(_name),
-                source="record_semantic_interpreter",
-                affects_gbif_extent=False,
-                affects_gss=True,
-                evidence=record_semantics.get("semantic_details"),
-            )
-        record_constraints["constraint_metadata"] = record_metadata
+        if not self._ensure_fitoclimate(self.search_extent):
+            self.dock.set_status('Area manuale conservata; carta fitoclimatica non pronta. '
+                                 'Completa il download e riavvia l’analisi.')
+            return False
+
+        geology_layer, geology_field = self._environment_input('geology')
+        soil_layer, soil_field = self._environment_input('soil')
+        trees_layer, trees_field = self._environment_input('trees')
+
+        record_constraints, record_semantics = self._interpret_ecological_record(feature)
 
         env_record = self.environment_overlay_service.apply(
             boundary_geom=boundary,
@@ -3582,98 +5447,11 @@ class PluginController:
             constraints=record_constraints,
         )
 
-        taxon_for_italic = self._get_taxon_value(feature) or scientific_name
-        italic_profile = self.italic_service.fetch_profile(taxon_for_italic)
-        italic_profile = self._attach_record_context_to_profile(italic_profile, feature)
-        italic_profile = self._attach_record_altitude_to_profile(italic_profile, feature)
-        profile = self.record_semantic_interpreter.merge_record_and_italic(record_semantics, italic_profile)
-        # Propaga l'esito unico del Substrate Resolution Engine nel contesto del
-        # record. I servizi successivi non devono riclassificare il substrato.
-        for _key in (
-            'substrate_group', 'substrate_raw', 'substrate_source',
-            'substrate_locked', 'substrate_confidence',
-            'substrate_resolution_reason',
-        ):
-            if _key in profile:
-                record_constraints[_key] = profile.get(_key)
-
-        layer_decision = self.ecological_layer_decision_service.decide(profile, record_constraints)
-        profile['layer_decision'] = layer_decision
-
-        ecology_constraints = self.ecology_engine.compute_constraints(profile)
-        ecology_score_result = self.ecology_engine.compute_score(
-            profile,
-            self._build_ecology_env_from_record(record_constraints, env_record),
+        profile, italic_constraints = self._prepare_ecological_profile(
+            feature, self._get_taxon_value(feature) or scientific_name,
+            record_constraints, record_semantics, env_record, manual=True,
         )
-        profile['gis_constraints'] = ecology_constraints
-        profile['ecological_score'] = ecology_score_result.get('score')
-        profile['ecological_score_details'] = ecology_score_result.get('details', [])
-
-        self.dock.set_italic_profile(profile)
-        italic_constraints = self.record_constraints_service.extract_italic_constraints(profile)
-        for _key in (
-            'substrate_group', 'substrate_raw', 'substrate_source',
-            'substrate_locked', 'substrate_confidence',
-            'substrate_resolution_reason',
-        ):
-            if _key in profile:
-                italic_constraints[_key] = profile.get(_key)
-        italic_constraints['layer_decision'] = layer_decision
-        if layer_decision.get('soil_ph_preference'):
-            italic_constraints['soil_ph_preference'] = layer_decision.get('soil_ph_preference')
-
-        soil_constraints = self.soil_service.infer_constraints(profile)
-        tree_constraint = self.tree_service.infer_tree_type(profile)
-
-        if ecology_constraints.get('rock_type'):
-            italic_constraints['rock_type'] = ecology_constraints.get('rock_type')
-        if ecology_constraints.get('substrate'):
-            italic_constraints['substrate'] = ecology_constraints.get('substrate')
-        if ecology_constraints.get('habitat'):
-            existing_h = italic_constraints.get('fallback_habitat') or []
-            italic_constraints['fallback_habitat'] = list(dict.fromkeys(existing_h + ecology_constraints.get('habitat')))
-            italic_constraints['habitat_classes'] = ecology_constraints.get('habitat')
-        if ecology_constraints.get('humidity'):
-            italic_constraints['humidity'] = ecology_constraints.get('humidity')
-        if ecology_constraints.get('slope'):
-            italic_constraints['slope'] = ecology_constraints.get('slope')
-        if ecology_constraints.get('altitude_min') is not None:
-            italic_constraints['altitude_min'] = ecology_constraints.get('altitude_min')
-        if ecology_constraints.get('altitude_max') is not None:
-            italic_constraints['altitude_max'] = ecology_constraints.get('altitude_max')
-
-        if soil_constraints.get('substrate'):
-            italic_constraints['substrate'] = soil_constraints.get('substrate')
-        if soil_constraints.get('rock_type'):
-            italic_constraints['rock_type'] = soil_constraints.get('rock_type')
-        if soil_constraints.get('fallback_substrata'):
-            existing = italic_constraints.get('fallback_substrata') or []
-            italic_constraints['fallback_substrata'] = list(dict.fromkeys(existing + soil_constraints.get('fallback_substrata')))
-        if soil_constraints.get('habitat_classes'):
-            existing_h = italic_constraints.get('fallback_habitat') or []
-            italic_constraints['fallback_habitat'] = list(dict.fromkeys(existing_h + soil_constraints.get('habitat_classes')))
-            italic_constraints['habitat_classes'] = soil_constraints.get('habitat_classes')
-        if tree_constraint:
-            italic_constraints['tree_type'] = tree_constraint
-
-        italic_metadata = list(italic_constraints.get("constraint_metadata") or [])
-        for _name, _source in [
-            ("soil_ph_preference", "soil_service"),
-            ("habitat_classes", "ecology_engine"),
-            ("humidity", "ecology_engine"),
-            ("slope", "ecology_engine"),
-            ("altitude_min", "ITALIC"),
-            ("altitude_max", "ITALIC"),
-        ]:
-            italic_metadata = self.record_constraints_service.add_derived_constraint(
-                italic_metadata, _name, italic_constraints.get(_name),
-                source=_source, affects_gbif_extent=False, affects_gss=True
-            )
-        self.current_constraint_metadata = self.record_constraints_service.merge_constraint_metadata(
-            record_metadata, italic_metadata
-        )
-        profile["constraint_metadata"] = list(self.current_constraint_metadata)
-        italic_constraints["constraint_metadata"] = italic_metadata
+        layer_decision = profile['layer_decision']
 
         env_italic = self.environment_overlay_service.apply(
             boundary_geom=self.search_extent,
@@ -3738,6 +5516,7 @@ class PluginController:
         else:
             self.dock.set_found_place(f'Zona manuale autonoma · buffer {radius_m:g} m')
         self.dock.set_status(' | '.join(status_parts))
+        return True
 
     def _get_record_altitude(self, feature):
         """Legge la quota dal record input, se presente.
@@ -3828,6 +5607,130 @@ class PluginController:
         return None
 
 
+    def _interpret_ecological_record(self, feature):
+        """Interpret the specimen label before applying taxon-level evidence."""
+        record_constraints = self.record_constraints_service.extract_record_constraints(feature, self.mapping)
+        record_semantics = self.record_semantic_interpreter.interpret(record_constraints)
+        record_constraints.update(record_semantics)
+        record_metadata = list(record_constraints.get("constraint_metadata") or [])
+        for _name in ["habitat", "humidity", "slope", "altitude_min", "altitude_max"]:
+            record_metadata = self.record_constraints_service.add_derived_constraint(
+                record_metadata, _name, record_semantics.get(_name),
+                source="record_semantic_interpreter",
+                affects_gbif_extent=False,
+                affects_gss=True,
+                evidence=record_semantics.get("semantic_details"),
+            )
+        record_constraints["constraint_metadata"] = record_metadata
+
+        return record_constraints, record_semantics
+
+    def _prepare_ecological_profile(self, feature, taxon, record_constraints, record_semantics,
+                                    env_record=None, *, manual=False):
+        """Prepare the same record-first profile for either geometry and for grid recovery."""
+        italic_profile = dict(self.italic_service.fetch_profile(taxon) or {})
+        italic_profile = self._attach_record_context_to_profile(italic_profile, feature)
+        italic_profile = self._attach_record_altitude_to_profile(italic_profile, feature)
+        profile = self.record_semantic_interpreter.merge_record_and_italic(record_semantics, italic_profile)
+        # Propaga l'esito unico del Substrate Resolution Engine nel contesto del
+        # record. I servizi successivi non devono riclassificare il substrato.
+        for _key in (
+            'substrate_group', 'substrate_raw', 'substrate_source',
+            'substrate_locked', 'substrate_confidence',
+            'substrate_resolution_reason', 'wood_condition',
+        ):
+            if _key in profile:
+                record_constraints[_key] = profile.get(_key)
+
+        layer_decision = self.ecological_layer_decision_service.decide(profile, record_constraints)
+        profile['layer_decision'] = layer_decision
+
+        ecology_constraints = self.ecology_engine.compute_constraints(profile)
+        profile['gis_constraints'] = ecology_constraints
+        if env_record is not None:
+            ecology_score_result = self.ecology_engine.compute_score(
+                profile, self._build_ecology_env_from_record(record_constraints, env_record),
+            )
+            profile['ecological_score'] = ecology_score_result.get('score')
+            profile['ecological_score_details'] = ecology_score_result.get('details', [])
+
+        self.dock.set_italic_profile(profile)
+        italic_constraints = self.record_constraints_service.extract_italic_constraints(profile)
+        for _key in (
+            'substrate_group', 'substrate_raw', 'substrate_source',
+            'substrate_locked', 'substrate_confidence',
+            'substrate_resolution_reason',
+        ):
+            if _key in profile:
+                italic_constraints[_key] = profile.get(_key)
+        italic_constraints['layer_decision'] = layer_decision
+        if layer_decision.get('soil_ph_preference'):
+            italic_constraints['soil_ph_preference'] = layer_decision.get('soil_ph_preference')
+
+        # Uniforma il comportamento non-saxicolo:
+        # - terricoli/muscicoli: usa inferenze suolo/pH
+        # - epifiti/lignicoli: usa inferenze alberi/boschi/forofita
+        soil_constraints = self.soil_service.infer_constraints(profile)
+        tree_constraint = self.tree_service.infer_tree_type(profile)
+
+        if ecology_constraints.get('rock_type'):
+            italic_constraints['rock_type'] = ecology_constraints.get('rock_type')
+        if ecology_constraints.get('substrate'):
+            italic_constraints['substrate'] = ecology_constraints.get('substrate')
+        if ecology_constraints.get('habitat'):
+            existing_h = italic_constraints.get('fallback_habitat') or []
+            italic_constraints['fallback_habitat'] = list(dict.fromkeys(existing_h + ecology_constraints.get('habitat')))
+            italic_constraints['habitat_classes'] = ecology_constraints.get('habitat')
+        if ecology_constraints.get('humidity'):
+            italic_constraints['humidity'] = ecology_constraints.get('humidity')
+        if ecology_constraints.get('slope'):
+            italic_constraints['slope'] = ecology_constraints.get('slope')
+        if ecology_constraints.get('altitude_min') is not None:
+            italic_constraints['altitude_min'] = ecology_constraints.get('altitude_min')
+        if ecology_constraints.get('altitude_max') is not None:
+            italic_constraints['altitude_max'] = ecology_constraints.get('altitude_max')
+
+        if soil_constraints.get('substrate'):
+            italic_constraints['substrate'] = soil_constraints.get('substrate')
+        if soil_constraints.get('rock_type') and (manual or not italic_constraints.get('rock_type')):
+            italic_constraints['rock_type'] = soil_constraints.get('rock_type')
+        if not manual and soil_constraints.get('soil_ph_preference'):
+            italic_constraints['soil_ph_preference'] = soil_constraints.get('soil_ph_preference')
+        if soil_constraints.get('fallback_substrata'):
+            existing = italic_constraints.get('fallback_substrata') or []
+            italic_constraints['fallback_substrata'] = list(dict.fromkeys(existing + soil_constraints.get('fallback_substrata')))
+        if soil_constraints.get('habitat_classes'):
+            existing_h = italic_constraints.get('fallback_habitat') or []
+            italic_constraints['fallback_habitat'] = list(dict.fromkeys(existing_h + soil_constraints.get('habitat_classes')))
+            italic_constraints['habitat_classes'] = soil_constraints.get('habitat_classes')
+
+        if profile.get('substrate_locked'):
+            italic_constraints['substrate'] = ecology_constraints['substrate']
+            italic_constraints['fallback_substrata'] = []
+
+        if tree_constraint:
+            italic_constraints['tree_type'] = tree_constraint
+
+        italic_metadata = list(italic_constraints.get("constraint_metadata") or [])
+        for _name, _source in [
+            ("soil_ph_preference", "soil_service"),
+            ("habitat_classes", "ecology_engine"),
+            ("humidity", "ecology_engine"),
+            ("slope", "ecology_engine"),
+            ("altitude_min", "ITALIC"),
+            ("altitude_max", "ITALIC"),
+        ]:
+            italic_metadata = self.record_constraints_service.add_derived_constraint(
+                italic_metadata, _name, italic_constraints.get(_name),
+                source=_source, affects_gbif_extent=False, affects_gss=True
+            )
+        self.current_constraint_metadata = self.record_constraints_service.merge_constraint_metadata(
+            record_constraints["constraint_metadata"], italic_metadata
+        )
+        profile["constraint_metadata"] = list(self.current_constraint_metadata)
+        italic_constraints["constraint_metadata"] = italic_metadata
+        return profile, italic_constraints
+
     def _attach_record_context_to_profile(self, profile, feature):
         """Aggiunge al profilo ITALIC anche i dati originali del cartellino.
 
@@ -3858,6 +5761,8 @@ class PluginController:
                     pass
             profile["raw_record"] = raw
             profile["record"] = raw
+            if raw.get("habitat_cartellino"):
+                profile["record_habitat_raw"] = raw["habitat_cartellino"]
 
             # Copia esplicitamente i campi che possono contenere forofita/albero.
             for name, value in raw.items():
@@ -4018,7 +5923,12 @@ class PluginController:
             else:
                 extent_text = f'Raggio di riferimento: {radius:g} m'
             summary = f'Area buffer: {area_text} • {extent_text}\nPasso griglia: {step:g} m (base)'
+            if self.search_geometry_mode == 'automatic' and self.current_resolved_locality is not None:
+                plan = self.current_resolved_locality.search_geometry.metadata.get('adaptive_buffer_plan') or {}
+                if 'point_radius_capped' in plan.get('reasons', ()):
+                    summary += '\nLimite del raggio automatico raggiunto. Controlla la copertura sulla mappa.'
         self.dock.lblBufferGridInfo.setText(summary)
+        self._update_osm_coverage()
         return step
 
     def _invalidate_candidate_results(self, clear_osm=True):
@@ -4047,17 +5957,35 @@ class PluginController:
 
     def _clear_osm_trails(self):
         """Discard only the managed temporary OSM layer, preserving user layers."""
-        if hasattr(self.dock, 'set_osm_trails_info'):
+        if self.dock is not None and not sip.isdeleted(self.dock):
             self.dock.set_osm_trails_info('')
+        self._buffer_trails_key = None
+        self._buffer_trails_result = None
+        self._online_area_download_errors.pop('buffer_trails', None)
         layer = getattr(self, 'current_osm_trail_layer', None)
         self.current_osm_trail_layer = None
-        if layer is not None and not sip.isdeleted(layer):
+        if layer is not None and not sip.isdeleted(layer) and not layer.customProperty('geolichen/area_role', ''):
             if QgsProject.instance().mapLayer(layer.id()) is not None:
                 QgsProject.instance().removeMapLayer(layer.id())
+
+    def _update_osm_visibility(self, *args):
+        project = QgsProject.instance()
+        per_buffer = self.dock.cmbOsmTrailMode.currentData() == 'buffer'
+        area_layer = self.area_data_service.layer('trails')
+        current = self.current_osm_trail_layer
+        for layer, active in ((area_layer, not per_buffer), (current if per_buffer else None, True)):
+            if layer is not None and not sip.isdeleted(layer):
+                node = project.layerTreeRoot().findLayer(layer.id())
+                if node is not None:
+                    node.setItemVisibilityChecked(active and self.dock.chkShowOsmTrails.isChecked())
 
     def finish_with_locality_centroid(self):
         """Save the full search-area centroid and sample DEMs without ecological ranking."""
         from ..gui.centroid_result_dialog import CentroidResultDialog
+
+        if self._preparing_online_area:
+            self.dock.set_status('Attendi la preparazione dei layer dell’area di interesse.')
+            return
 
         layer = self._valid_input_or_active_layer()
         feature = self._selected_feature()
@@ -4073,6 +6001,8 @@ class PluginController:
         boundary = self.search_extent
         if boundary is None or boundary.isEmpty():
             self._warn('Crea prima l’area di ricerca della località.')
+            return
+        if not self._ensure_tinitaly_dem(boundary):
             return
         try:
             wgs84 = QgsCoordinateReferenceSystem('EPSG:4326')
@@ -4100,6 +6030,7 @@ class PluginController:
                 self._write_confirmed_point_to_feature(layer, feature, values, point)
             else:
                 self._append_confirmed_result(layer, feature, values, point)
+                self._hide_tinitaly_after_confirmation()
             self.current_centroid_result = {
                 'longitude': point.x(), 'latitude': point.y(),
                 'altitude_m': elevation, 'method': 'locality_centroid',
@@ -4154,37 +6085,6 @@ class PluginController:
         except Exception:
             pass
         return 0.60
-
-
-    def _selected_accessibility_layers(self):
-        """Ritorna layer accessibilità selezionati.
-
-        The selector contains vector line layers usable by the distance engine.
-        """
-        layers = []
-        try:
-            if hasattr(self.dock, "lstAccessibilityLayers"):
-                for i in range(self.dock.lstAccessibilityLayers.count()):
-                    item = self.dock.lstAccessibilityLayers.item(i)
-                    if item and item.checkState() == Qt.CheckState.Checked:
-                        label = item.text()
-                        clean = label.replace(" [VectorTile]", "")
-                        lyr = self._layer_by_name(clean)
-                        if lyr is not None:
-                            layers.append(lyr)
-        except Exception:
-            layers = []
-
-        if not layers:
-            try:
-                if hasattr(self.dock, 'cmbTrailLayer'):
-                    lyr = self._layer_by_name(self.dock.cmbTrailLayer.currentText())
-                    if lyr is not None:
-                        layers.append(lyr)
-            except Exception:
-                pass
-
-        return layers
 
 
     def _update_candidate_selection_layer(self, selected_candidate, metadata):
@@ -4256,6 +6156,7 @@ class PluginController:
             center_source=center_source,
             locality_context=self.current_locality_context,
             resolved_locality=self.current_resolved_locality,
+            checkpoint=self._batch_checkpoint if self._batch_dialog_active else None,
         )
         uncertainty_m = float(uncertainty.get('coordinate_uncertainty_m') or
                               uncertainty.get('uncertainty_m') or 0.0)
@@ -4283,8 +6184,7 @@ class PluginController:
 
     def find_and_save_automatic_point(self):
         """Resolve locality interactively, then rank and save rank 1 without map clicks."""
-        if (getattr(self, '_automatic_point_running', False)
-                or self._ecological_choice_running or self._candidate_dialog_busy):
+        if not self._can_start_ecological_analysis(self.find_and_save_automatic_point):
             return
         self.stop_confirm_point_capture()
         self._automatic_point_running = True
@@ -4385,6 +6285,11 @@ class PluginController:
         "termina linea": il corridoio viene chiuso, registrato come Search
         Geometry e passato alla normale pipeline.
         """
+        if self._preparing_online_area or self._preparing_buffer_trails:
+            self.dock.set_status('Attendi la preparazione dei layer dell’area di interesse.')
+            return
+        if not self._require_environment_fields():
+            return
         # UX robusta per la linea manuale: oltre al click destro, anche il
         # pulsante di ricerca può terminare il disegno. Evita il falso messaggio
         # "Nessun buffer/boundary disponibile" quando la linea è visibile ma
@@ -4414,109 +6319,81 @@ class PluginController:
 
         if not self._require_current_analysis_record():
             return
-        previous_osm_layer = self.current_osm_trail_layer
-        trail_layers = [layer for layer in self._selected_accessibility_layers()
-                        if layer is not previous_osm_layer
-                        and not layer.customProperty('geolichen/temporary_osm_trails', False)]
+        trail_layers = []
         self._ensure_aux_services()
 
         if self.current_boundary is None or self.current_boundary.isEmpty():
             self._warn('Nessun buffer/boundary disponibile. Prima analizza un record, crea un buffer manuale oppure termina la linea manuale.')
             return
 
+        if not self._ensure_tinitaly_dem(self.search_extent):
+            self._invalidate_candidate_results(clear_osm=False)
+            return
+
+        if not self._ensure_fitoclimate(self.search_extent):
+            self._invalidate_candidate_results(clear_osm=False)
+            return
         measure = (self.performance_service.measure if self.performance_service is not None
                    else lambda name: nullcontext({}))
 
-        self._clear_osm_trails()
-
-        # OSM/Overpass: scarica una sola volta per elaborazione i sentieri
-        # presenti nella SearchGeometry e li aggiunge ai layer di accessibilità.
+        per_buffer = self.dock.cmbOsmTrailMode.currentData() == 'buffer'
         osm_notice = ''
-        try:
-            use_osm = True
-            if hasattr(self.dock, "chkUseOsmTrails"):
-                use_osm = bool(self.dock.chkUseOsmTrails.isChecked())
-            if use_osm and self.search_extent is not None and not self.search_extent.isEmpty():
-                self.dock.set_status("Download sentieri OpenStreetMap…")
-                self.dock.set_osm_trails_info('OSM: richiesta dei percorsi nel buffer in corso…')
-                # The trail query is independent from the OSM locality query.
-                # Remove only the previous temporary trail layer; never reuse a
-                # locality-geometry response as if it already contained trails.
-                with measure("download_sentieri_osm") as timing:
-                    osm_result = self.osm_trail_service.fetch(
-                        self.search_extent,
-                        QgsCoordinateReferenceSystem("EPSG:4326"),
-                    )
-                    timing.update(success=osm_result.success, from_cache=osm_result.from_cache,
-                                  feature_count=osm_result.feature_count)
-
-                if osm_result.success and osm_result.layer is not None and osm_result.feature_count > 0:
-                    self.current_osm_trail_layer = osm_result.layer
-                    trail_layers = [osm_result.layer] + [lyr for lyr in trail_layers if lyr is not osm_result.layer]
-                    if hasattr(self.dock, "chkShowOsmTrails") and self.dock.chkShowOsmTrails.isChecked():
-                        if QgsProject.instance().mapLayer(osm_result.layer.id()) is None:
-                            QgsProject.instance().addMapLayer(osm_result.layer)
-                    cache_text = " (cache)" if osm_result.from_cache else ""
-                    summary = self.osm_trail_service.layer_summary(osm_result.layer) + cache_text
-                    if osm_result.warning:
-                        summary += ' ' + str(osm_result.warning)
-                        osm_notice = str(osm_result.warning)
-                    self.dock.set_osm_trails_info(summary)
-                    self.dock.set_status(
-                        f"{osm_result.feature_count} geometrie sentieristiche OSM trovate{cache_text}"
-                    )
-                else:
-                    self.current_osm_trail_layer = None
-                    osm_notice = ('Dati sentieristici OSM non disponibili: ' + str(osm_result.error)
-                                  if osm_result.error else 'Nessun sentiero OSM trovato nell’area.')
-                    self.dock.set_status(osm_notice)
-                    self.dock.set_osm_trails_info(osm_notice)
-        except Exception as exc:
-            self.current_osm_trail_layer = None
-            osm_notice = 'Analisi OSM non disponibile: ' + str(exc)
+        if per_buffer:
+            self._prepare_buffer_trails()
+            if not self._require_current_analysis_record():
+                return
+            osm_result = self._trails_for_current_buffer()
+        else:
+            self._clear_osm_trails()
+            osm_result = None
+            if self.dock.chkUseOsmTrails.isChecked():
+                with measure('riuso_sentieri_area') as timing:
+                    osm_result = self._trails_for_current_buffer()
+                    if osm_result is not None:
+                        timing.update(success=osm_result.success, from_cache=osm_result.from_cache,
+                                      feature_count=osm_result.feature_count)
+        if osm_result is not None and osm_result.success:
+            self.current_osm_trail_layer = osm_result.layer
+            self._update_osm_visibility()
+            scope = 'nel buffer' if per_buffer else 'nell’area scaricata'
+            summary = self.osm_trail_service.layer_summary(osm_result.layer, scope=scope)
+            osm_notice = str(osm_result.warning or '')
+            if per_buffer:
+                source = 'Archivio OSM locale.' if osm_result.from_cache else 'Sentieri scaricati per questo buffer.'
+                osm_notice = ' '.join(filter(None, (source, osm_notice)))
+            self.dock.set_osm_trails_info(summary + ' · © OpenStreetMap contributors — ODbL 1.0 ' + osm_notice)
+            if osm_result.feature_count:
+                trail_layers.append(osm_result.layer)
+        elif self.dock.chkUseOsmTrails.isChecked():
+            reason = osm_result.error if osm_result is not None else 'Sentieri OSM del buffer non disponibili.'
+            osm_notice = f'{reason} L’analisi prosegue senza il contributo dei sentieri.'
             self.dock.set_osm_trails_info(osm_notice)
-            try:
-                self.dock.set_status(osm_notice)
-            except Exception:
-                pass
+        self._update_osm_coverage()
 
-        trail_layer = trail_layers[0] if trail_layers else None
-
-        profile = {}
-        if self.current_environment_result:
-            profile = self.current_environment_result.get('italic_profile') or {}
-        if not profile and self.current_feature is not None:
-            taxon = self._get_taxon_value(self.current_feature)
-            if taxon:
-                profile = self.italic_service.fetch_profile(taxon)
-                self.dock.set_italic_profile(profile)
-
+        profile = (self.current_environment_result or {}).get('italic_profile')
         if not profile:
-            self._warn('Nessun profilo ITALIC disponibile per calcolare la suitability.')
-            return
-
-        if self.current_feature is not None:
-            profile = self._attach_record_context_to_profile(profile, self.current_feature)
+            feature = self._selected_feature()
+            taxon = self._get_taxon_value(feature) if feature is not None else None
+            if not taxon:
+                self._warn('Nessun profilo ITALIC disponibile per calcolare la suitability.')
+                return
+            record_constraints, record_semantics = self._interpret_ecological_record(feature)
+            profile, _ = self._prepare_ecological_profile(
+                feature, taxon, record_constraints, record_semantics,
+                manual=str(self.search_geometry_mode).startswith('manual'),
+            )
+            if not self._require_current_analysis_record():
+                return
+        elif self.current_feature is not None:
+            profile = self._attach_record_context_to_profile(dict(profile), self.current_feature)
             profile = self._attach_record_altitude_to_profile(profile, self.current_feature)
-        geology_layer = self._layer_by_name(self.dock.cmbGeologyLayer.currentText())
-        soil_layer = self._layer_by_name(self.dock.cmbSoilLayer.currentText())
-        trees_layer = self._layer_by_name(self.dock.cmbTreesLayer.currentText())
-        vegetation_belt_layer = self._layer_by_name(self.dock.cmbVegetationBeltLayer.currentText()) if hasattr(self.dock, 'cmbVegetationBeltLayer') else None
-        geology_field = self.dock.cmbGeologyField.currentText() or None
-        soil_field = self.dock.cmbSoilField.currentText() or None
-        trees_field = self.dock.cmbTreesField.currentText() or None
-        vegetation_belt_field = self.dock.cmbVegetationBeltField.currentText() if hasattr(self.dock, 'cmbVegetationBeltField') else None
-        vegetation_belt_field = vegetation_belt_field or None
+        geology_layer, geology_field = self._environment_input('geology')
+        soil_layer, soil_field = self._environment_input('soil')
+        trees_layer, trees_field = self._environment_input('trees')
         dem_layers = self._selected_dem_layers()
         dem_layer = dem_layers[0] if dem_layers else None
 
         try:
-            if not profile.get('layer_decision'):
-                record_constraints = {}
-                if self.current_feature is not None and self.mapping is not None:
-                    record_constraints = self.record_constraints_service.extract_record_constraints(self.current_feature, self.mapping)
-                profile['layer_decision'] = self.ecological_layer_decision_service.decide(profile, record_constraints)
-
             manual_search = str(self.search_geometry_mode).startswith('manual')
             context = self.context_engine.infer_context(
                 geocoding_result=None if manual_search else getattr(self, "current_geocoding_result", None),
@@ -4534,7 +6411,11 @@ class PluginController:
             except Exception:
                 context_point = None
 
-            with measure("calcolo_ecologico"):
+            phases = (self.performance_service.measure_phases() if self.performance_service is not None
+                      else nullcontext())
+            samples = (self.performance_service.measure_repeated("ecologia_campionamento_e_punteggi")
+                       if self.performance_service is not None else nullcontext(nullcontext))
+            with measure("calcolo_ecologico"), phases as advance_phase, samples as measure_sample:
                 result = self.habitat_suitability_service.find_best_point(
                     # La griglia deve essere generata sull'intera SearchGeometry,
                     # mai sulla DocumentedGeometry o sull'ecological_candidate_extent.
@@ -4549,10 +6430,9 @@ class PluginController:
                     soil_field=soil_field,
                     trees_layer=trees_layer,
                     trees_field=trees_field,
-                    trail_layer=trail_layer,
+                    deadwood_layer=QgsProject.instance().mapLayer(self.dock.cmbDeadwoodLayer.currentData() or ''),
                     trail_layers=trail_layers,
-                    vegetation_belt_layer=vegetation_belt_layer,
-                    vegetation_belt_field=vegetation_belt_field,
+                    fitoclimate_layer=self._fitoclimate_layer,
                     dem_layer=dem_layer,
                     dem_layers=dem_layers,
                     grid_step_m=self._get_suitability_grid_step(),
@@ -4564,6 +6444,9 @@ class PluginController:
                     context=context,
                     context_point=context_point,
                     locality_context=self.current_locality_context,
+                    _advance_phase=advance_phase,
+                    _measure_sample=measure_sample,
+                    _checkpoint=self._batch_checkpoint if self._batch_dialog_active else None,
                 )
 
             result['osm_trails_notice'] = osm_notice
@@ -4599,7 +6482,8 @@ class PluginController:
                 f"visualizzazione={self._get_suitability_visualization_mode()}"
             )
             if hasattr(self.dock, 'set_habitat_suitability'):
-                self.dock.set_habitat_suitability(msg)
+                geology_notice = self._geology_analysis_notice(geology_layer, geology_field, env)
+                self.dock.set_habitat_suitability(msg + (f'\n{geology_notice}' if geology_notice else ''))
 
             top_points = result.get('top_points') or []
             top_lines = []
@@ -4632,6 +6516,9 @@ class PluginController:
                                  + ((' | ' + osm_notice) if osm_notice else ''))
             return result
 
+        except InterruptedError:
+            self._invalidate_candidate_results(clear_osm=False)
+            raise
         except Exception as exc:
             self._invalidate_candidate_results(clear_osm=False)
             if 'Nessun punto candidato compatibile' in str(exc):
@@ -4678,17 +6565,24 @@ class PluginController:
             'italic_profile': italic_profile or {},
         }
 
-    def _select_geocoding_candidate_if_needed(self, result):
-        """Mostra il selettore candidati e gestisce Cancel correttamente.
-
-        GeoLichen 2.6:
-        se l'utente preme Cancel, l'analisi si interrompe e NON viene
-        costruito nessun buffer con candidati di fallback.
-        """
+    def _select_geocoding_candidate_if_needed(self, result, *, allow_interactive_search=False, query_hint='',
+                                              allow_buffer=True):
+        """Choose a candidate and stop the batch if its locality dialog is cancelled."""
         if result is None:
             return result
 
         candidates = getattr(result, "candidates", None) or self._geocoding_candidates(result)
+
+        def search_more(query, previous):
+            service = self.geocoding_service
+            cache_only = service.cache_only
+            try:
+                if allow_interactive_search:
+                    service.cache_only = False
+                return service.search_more(query, getattr(self.current_locality_context, 'municipality', ''), previous)
+            finally:
+                service.cache_only = cache_only
+
         dlg = None
         try:
             try:
@@ -4698,16 +6592,23 @@ class PluginController:
             dlg = CandidateSelectorDialog(
                 candidates, self.iface.mainWindow(),
                 preview_callback=self._preview_geocoding_candidate,
-                query=getattr(self, 'current_locality_text', '') or result.query or '',
+                query=query_hint or getattr(self, 'current_locality_text', '') or result.query or '',
                 area_search_callback=(lambda query, previous: self.geocoding_service.search_in_area(
                     query, getattr(self.current_locality_context, 'municipality', ''), initial_map_bbox))
                     if initial_map_bbox else None,
-                search_callback=lambda query, previous: self.geocoding_service.search_more(
-                    query, getattr(self.current_locality_context, 'municipality', ''), previous))
+                search_callback=search_more,
+                batch_review=allow_interactive_search, allow_buffer=allow_buffer)
             messages = [value for value in (result.error, getattr(result, 'warning', None)) if value]
             if messages:
                 dlg.search_status.setText(' '.join(messages))
             accepted = dlg.exec()
+            if allow_interactive_search:
+                batch = self._batch_dialog
+                if batch is not None and not sip.isdeleted(batch):
+                    if accepted == CandidateSelectorDialog.MANUAL_BATCH_RECORD:
+                        batch.request_manual()
+                    elif accepted == QDialog.DialogCode.Rejected:
+                        batch._stop()
             if accepted != QDialog.DialogCode.Accepted:
                 return None
 
@@ -4964,7 +6865,7 @@ class PluginController:
     def _get_attr(self, feature, field_name):
         if field_name and field_name in feature.fields().names():
             value = feature[field_name]
-            return str(value) if value not in [None, ''] else None
+            return str(value) if not QgsVariantUtils.isNull(value) and value != '' else None
         return None
 
     def _geometry_to_canvas_crs(self, geometry):

@@ -18,6 +18,8 @@ SUITES = (
     'regression_release_tools.py', 'regression_security.py',
     'regression_scoring.py', 'regression_analysis.py',
     'regression_osm_geocoding.py', 'regression_locality_search.py',
+    'regression_environment_fields.py',
+    'regression_tinitaly.py', 'regression_fitoclimate.py', 'regression_cache_cleanup.py', 'regression_online_area.py',
     'regression_interface.py', 'regression_diagnostics.py', 'smoke_qgis.py',
 )
 

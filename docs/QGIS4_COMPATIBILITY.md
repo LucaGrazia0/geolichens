@@ -1,4 +1,4 @@
-# Compatibilità QGIS — GeoLichen 15.6.34
+# Compatibilità QGIS — GeoLichen 15.6.37
 
 La release è sperimentale. I metadati consentono QGIS da **3.40** alla serie
 **4.2**, con Python, NumPy e GDAL/OGR normalmente forniti da QGIS.
@@ -6,9 +6,13 @@ Versioni precedenti e future non sono dichiarate per questa distribuzione.
 
 ## Evidenze e limiti
 
+Gli esiti Linux su GitHub riportati sotto riguardano la 15.6.34 precedente.
+La 15.6.37 richiede una nuova esecuzione dei job dopo il caricamento dei sorgenti.
+Le prove locali macOS sono registrate nel resoconto della revisione corrente.
+
 | Ambiente | Evidenza disponibile | Limite |
 | --- | --- | --- |
-| macOS, QGIS 3.44.9 / Qt 5 | Suite locali e prove d'uso dell'autore | Non tutte le configurazioni dei provider |
+| macOS, QGIS 3.44.9 / Qt 5 | Suite locali 15.6.37; prove d'uso sulle revisioni precedenti | Non tutte le configurazioni dei provider |
 | Linux, QGIS 3.40.15 / Qt 5 | Suite complete nel runtime reale su GitHub | Prova automatica senza operatore |
 | Linux, QGIS 4.2.3 / Qt 6 | Suite complete nel runtime reale su GitHub | Prova automatica senza operatore |
 | Windows, QGIS 3.40 o 4.2 | Procedura di test pronta | Release corrente non ancora verificata |

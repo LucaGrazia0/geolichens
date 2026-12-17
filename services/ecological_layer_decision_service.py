@@ -36,6 +36,7 @@ class EcologicalLayerDecisionService:
             or record_constraints.get("substrate_locked")
             or (profile.get("record_locks") or {}).get("substrate")
         )
+        legacy_inference = not (locked or profile.get("substrate_resolution_reason"))
 
         text = self._profile_text(profile)
         substrata = " ".join(str(x) for x in (profile.get("substrata") or []))
@@ -48,6 +49,8 @@ class EcologicalLayerDecisionService:
             is_epi = group == "epiphyte"
             is_lign = group == "lignicolous"
             is_musc = group == "moss"
+        elif not legacy_inference:
+            is_sax = is_terr = is_epi = is_lign = is_musc = False
         else:
             is_sax = self._has_any(all_text, self.SAXICOLOUS)
             is_terr = self._has_any(all_text, self.TERRICOLOUS)
@@ -74,9 +77,11 @@ class EcologicalLayerDecisionService:
             primary = "soil"
         elif group in ("epiphyte", "lignicolous"):
             primary = "trees"
+        elif group == "other":
+            primary = "generic"
         elif not (use_geology or use_soil or use_trees):
             primary = "unknown"
-            use_geology = bool(profile.get("rock_type")) and not locked
+            use_geology = bool(profile.get("rock_type")) and legacy_inference
         elif use_trees:
             primary = "trees"
         elif use_soil:

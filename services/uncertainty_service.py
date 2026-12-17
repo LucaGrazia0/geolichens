@@ -45,6 +45,7 @@ class UncertaintyService:
         datum_error_m=0,
         locality_context=None,
         resolved_locality=None,
+        checkpoint=None,
     ):
         features_data = features_data or []
         distance_func = self.model_service.make_distance_func()
@@ -107,6 +108,7 @@ class UncertaintyService:
             distance_func=distance_func,
             model_radius_m=model.get("model_radius_m"),
             grid_step_m=grid_step_m,
+            checkpoint=checkpoint,
         )
 
         # Fase 12, Blocco C: la geometria documentale SLGE è la sola sorgente

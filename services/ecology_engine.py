@@ -56,12 +56,12 @@ class EcologyEngine:
             constraints["altitude_min"] = 1200
             constraints["altitude_max"] = 2400
 
-        if rock_type in {"siliceo", "calcareo", "misto"}:
+        if group != "other" and rock_type in {"siliceo", "calcareo", "misto"}:
             constraints["rock_type"] = rock_type
 
         # Legacy ITALIC fallback only when the central resolver did not return
         # a supported group. This branch must never override a locked record.
-        if group == "unknown":
+        if group == "unknown" and not (constraints["substrate_locked"] or profile.get("substrate_resolution_reason")):
             fallback_group = self._substrate_group_from_italic(substrata, habitat)
             if fallback_group != "unknown":
                 group = fallback_group
@@ -94,7 +94,7 @@ class EcologyEngine:
             pass
 
         # Explicit record values remain authoritative for their own fields.
-        if locks.get("rock_type") and profile.get("rock_type"):
+        if group != "other" and locks.get("rock_type") and profile.get("rock_type"):
             constraints["rock_type"] = profile.get("rock_type")
         if locks.get("tree_type") and profile.get("tree_type"):
             constraints["tree_type"] = profile.get("tree_type")
@@ -122,9 +122,12 @@ class EcologyEngine:
             "epiphyte": "epiphyte", "epifita": "epiphyte", "albero": "epiphyte",
             "lignicolous": "lignicolous", "lignicolo": "lignicolous", "legno": "lignicolous",
             "moss": "moss", "muschio": "moss", "muscicolo": "moss",
+            "other": "other",
         }
         if group in aliases:
             return aliases[group]
+        if profile.get("substrate_locked") or (profile.get("record_locks") or {}).get("substrate"):
+            return "unknown"
 
         # Compatibility with profiles produced before substrate_group existed.
         legacy = self._clean(profile.get("substrate"))
