@@ -309,8 +309,9 @@ class InterfaceRegression(unittest.TestCase):
         self.assertEqual((confirmed['inc_loc_m'], confirmed['inc_geo_m']), (325, 87))
 
     def test_sequence_uses_real_pipeline_and_refers_wrong_locality(self):
-        from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
+        from qgis.PyQt.QtWidgets import QProgressDialog
         from geolichen.services.geocoding_service import GeocodingResult
+        from geolichen.services.osm_trail_service import OsmTrailResult
         from geolichen.services.specimen_table_service import DONE, READY, REVIEW, SpecimenTableService
 
         path = Path(TEMP) / 'batch-synthetic.gpkg'
@@ -319,21 +320,39 @@ class InterfaceRegression(unittest.TestCase):
             {'gl_id': 'GL-02', 'gl_stato': READY, 'localita': 'Foppe di Braone', 'comune': 'Braone', 'taxon': 'Test species'},
         ], path)
         QgsProject.instance().addMapLayer(layer)
-        dialog = SpecimenBatchDialog(self.c, layer, self.iface.mainWindow())
+        self.dock.cmbRecordLayer.setCurrentIndex(self.dock.cmbRecordLayer.findData(layer.id()))
+        self.dock.btnRunSpecimenBatch.click()
+        dialog = self.c._batch_dialog
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.layer_id, layer.id())
+        self.assertTrue(dialog.isVisible())
         dialog.preview.setChecked(False)
-        self.c._batch_dialog = dialog
         confirmed = {'center': [10.2, 46.05], 'text': 'Monte Pornina', 'place_name': 'Monte Pornina, Vione',
                      'place_type': ['poi'], '_geolichen_confirmed_locality': True}
         wrong = {'center': [10.2, 46.05], 'text': 'Municipio di Braone', 'place_name': 'Municipio di Braone',
                  'place_type': ['poi'], 'properties': {'city': 'Braone', 'osm_value': 'townhall'}}
         boundary = metric_buffer(85)
+        self.dock.cmbOsmTrailMode.setCurrentIndex(self.dock.cmbOsmTrailMode.findData('buffer'))
+        self.dock.chkUseOsmTrails.setChecked(True)
+
+        def finish_download(geometry, crs, *, feedback):
+            progress = next(item for item in self.iface.mainWindow().findChildren(QProgressDialog)
+                            if item.windowTitle() == 'GeoLichen — Sentieri Dresel')
+            progress.show()
+            APP.processEvents()
+            self.assertFalse(feedback.isCanceled())
+            payload = {'elements': [{'type': 'way', 'id': 64, 'tags': {'highway': 'path'},
+                                    'geometry': [{'lon': 10.198, 'lat': 46.05}, {'lon': 10.202, 'lat': 46.05}]}]}
+            trails, count, warning = self.c.osm_trail_service._parse_to_layer(payload, geometry)
+            return OsmTrailResult(success=True, layer=trails, feature_count=count, warning=warning)
 
         def lookup(*, locality_context, **kwargs):
             self.assertTrue(self.c.geocoding_service.cache_only)
             candidate = confirmed if locality_context.municipality == 'Vione' else wrong
             return GeocodingResult(ok=True, feature=candidate, candidates=[candidate], matched_source='locality')
 
-        with patch.object(self.c.geocoding_service, 'geocode_prefer_municipality', side_effect=lookup), \
+        with patch.object(self.c.osm_trail_service, 'fetch', side_effect=finish_download) as download, \
+             patch.object(self.c.geocoding_service, 'geocode_prefer_municipality', side_effect=lookup), \
              patch.object(self.c, '_select_geocoding_candidate_if_needed') as user_dialog, \
              patch.object(self.c.initial_boundary_service, 'build_extents', return_value={
                  'search_extent': boundary, 'documented_extent': QgsGeometry(boundary),
@@ -344,7 +363,10 @@ class InterfaceRegression(unittest.TestCase):
                 if not dialog.running:
                     break
             self.assertFalse(dialog.running)
+            self.assertEqual(download.call_count, 1)
+            self.assertEqual(dialog.completed, 2)
             user_dialog.assert_not_called()
+        self.dock.chkUseOsmTrails.setChecked(False)
 
         saved = QgsVectorLayer(f'{path}|layername=campioni_geolichen', 'Rilettura', 'ogr')
         rows = {feature['gl_id']: feature for feature in saved.getFeatures()}
@@ -372,6 +394,167 @@ class InterfaceRegression(unittest.TestCase):
             self.assertFalse(dialog.running)
             self.assertTrue(selector.call_args.kwargs['allow_interactive_search'])
             self.assertEqual(layer.getFeature(rows['GL-02'].id())['gl_stato'], DONE)
+
+    def test_batch_locality_dialog_distinguishes_cancel_from_skip(self):
+        from qgis.PyQt.QtWidgets import QDialogButtonBox
+        from geolichen.gui.candidate_selector_dialog import CandidateSelectorDialog
+        from geolichen.services.geocoding_service import GeocodingResult
+        from geolichen.services.specimen_table_service import DONE, MANUAL_REVIEW_DETAIL, READY, REVIEW, SpecimenTableService
+
+        layer = SpecimenTableService().write([
+            {'gl_id': 'GL-01', 'gl_stato': READY, 'localita': 'Monte Pornina'},
+            {'gl_id': 'GL-02', 'gl_stato': READY, 'localita': 'Passo Rolle'},
+        ], Path(TEMP) / 'batch-cancel-locality.gpkg')
+        QgsProject.instance().addMapLayer(layer)
+        self.dock.cmbRecordLayer.setCurrentIndex(self.dock.cmbRecordLayer.findData(layer.id()))
+        self.dock.btnRunSpecimenBatch.click()
+        batch = self.c._batch_dialog
+        batch.review_localities.setChecked(True)
+        responses = iter(('cancel', 'skip', 'cancel', 'manual'))
+        sample = {'center': [10.2, 46.05], 'text': 'Località dubbia', 'place_type': ['locality']}
+
+        def choose(dialog):
+            self.assertTrue(dialog.batch_review)
+            action = next(responses)
+            if action == 'skip':
+                dialog.skip_button.click()
+            elif action == 'manual':
+                dialog.manual_button.click()
+            else:
+                dialog.buttons.button(QDialogButtonBox.StandardButton.Cancel).click()
+            return dialog.result()
+
+        with patch.object(self.c.geocoding_service, 'geocode_prefer_municipality',
+                          return_value=GeocodingResult(ok=True, feature=sample, candidates=[sample])) as lookup, \
+             patch.object(CandidateSelectorDialog, 'exec', new=choose), \
+             patch.object(self.c, 'find_habitat_suitability_point') as rank:
+            batch.start.click()
+            for _ in range(10):
+                APP.processEvents()
+                if not batch.running:
+                    break
+            self.assertFalse(batch.running)
+            self.assertEqual(lookup.call_count, 1)
+            self.assertEqual([feature['gl_stato'] for feature in layer.getFeatures()], [READY, READY])
+
+            batch.start.click()
+            for _ in range(10):
+                APP.processEvents()
+                if not batch.running:
+                    break
+            self.assertFalse(batch.running)
+            self.assertEqual(lookup.call_count, 3)
+            self.assertEqual([feature['gl_stato'] for feature in layer.getFeatures()], [REVIEW, READY])
+
+            batch.retry.setChecked(False)
+            batch.start.click()
+            for _ in range(10):
+                APP.processEvents()
+                if not batch.running:
+                    break
+            self.assertFalse(batch.running)
+            self.assertEqual(lookup.call_count, 4)
+            rank.assert_not_called()
+        self.assertTrue(batch.isVisible())
+        self.assertTrue(batch.stop.isEnabled())
+        self.assertFalse(self.dock.manualGeometrySection.content.isHidden())
+        self.assertTrue(self.dock.btnManualPoint.isEnabled())
+        self.assertEqual(layer.selectedFeatureIds(), [2])
+        self.assertEqual(layer.getFeature(2)['gl_dettaglio'], MANUAL_REVIEW_DETAIL)
+        self.assertTrue(all(feature['longitude'] == NULL for feature in layer.getFeatures()))
+        self.c._write_confirmed_point_to_feature(
+            layer, layer.getFeature(2), {'x_field': 'longitude', 'y_field': 'latitude', 'x': 10.2, 'y': 46.05})
+        self.assertEqual(layer.getFeature(2)['gl_stato'], DONE)
+        self.dock.btnRunSpecimenBatch.click()
+        self.assertIs(self.c._batch_dialog, batch)
+        self.assertTrue(batch.isVisible())
+
+    def test_batch_download_restores_explicit_button_state(self):
+        from qgis.PyQt.QtWidgets import QProgressDialog
+        from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
+
+        batch = SpecimenBatchDialog(self.c, self.records, self.iface.mainWindow())
+        self.c._batch_dialog = batch
+        self.c._batch_dialog_active = True
+        self.dock.setEnabled(False)
+        self.dock.btnManualLine.setEnabled(False)
+
+        def finish_dem(*args, **kwargs):
+            progress = next(item for item in self.iface.mainWindow().findChildren(QProgressDialog)
+                            if item.windowTitle() == 'GeoLichen — DEM TINItaly')
+            progress.show()
+            APP.processEvents()
+            return {'from_cache': True}
+
+        with patch.object(self.c.tinitaly_dem_service, 'fetch', side_effect=finish_dem):
+            self.c._fetch_tinitaly(metric_buffer(80), QgsCoordinateReferenceSystem('EPSG:4326'), 0.1)
+        self.dock.setEnabled(True)
+        self.assertFalse(batch.stop_requested)
+        self.assertTrue(self.dock.btnManualPoint.isEnabled())
+        self.assertFalse(self.dock.btnManualLine.isEnabled())
+
+    def test_batch_resumes_after_manual_map_point_and_saved_preview(self):
+        from geolichen.gui.candidate_selector_dialog import CandidateSelectorDialog
+        from geolichen.services.geocoding_service import GeocodingResult
+        from geolichen.services.specimen_table_service import DONE, MANUAL_REVIEW_DETAIL, READY, SpecimenTableService
+
+        layer = SpecimenTableService().write([
+            {'gl_id': 'GL-01', 'gl_stato': READY, 'localita': 'Località da risolvere', 'taxon': 'Test species'},
+            {'gl_id': 'GL-02', 'gl_stato': READY, 'localita': 'Passo Rolle', 'taxon': 'Test species'},
+        ], Path(TEMP) / 'batch-manual-map.gpkg')
+        QgsProject.instance().addMapLayer(layer)
+        self.dock.cmbRecordLayer.setCurrentIndex(self.dock.cmbRecordLayer.findData(layer.id()))
+        self.dock.btnRunSpecimenBatch.click()
+        batch = self.c._batch_dialog
+        batch.review_localities.setChecked(True)
+        confirmed = {'center': [10.2, 46.05], 'text': 'Passo Rolle', 'place_name': 'Passo Rolle',
+                     'place_type': ['poi'], '_geolichen_confirmed_locality': True}
+
+        def lookup(*, locality_context, **kwargs):
+            if locality_context.locality == 'Passo Rolle':
+                return GeocodingResult(ok=True, feature=confirmed, candidates=[confirmed], matched_source='locality')
+            return GeocodingResult(error='Nessuna corrispondenza')
+
+        def choose(dialog):
+            dialog.manual_button.click()
+            return dialog.result()
+
+        boundary = metric_buffer(85)
+        with patch.object(self.c.geocoding_service, 'geocode_prefer_municipality', side_effect=lookup) as search, \
+             patch.object(CandidateSelectorDialog, 'exec', new=choose), \
+             patch.object(self.c.initial_boundary_service, 'build_extents', return_value={
+                'search_extent': boundary, 'documented_extent': QgsGeometry(boundary),
+             }), patch.object(self.c.italic_service, 'fetch_profile', return_value=copy.deepcopy(PROFILE)):
+            batch.start.click()
+            APP.processEvents()
+            self.assertFalse(batch.running)
+            self.assertEqual(layer.getFeature(1)['gl_dettaglio'], MANUAL_REVIEW_DETAIL)
+
+            self.dock.txtManualBuffer.setText('85')
+            self.dock.btnManualPoint.click()
+            with patch.object(self.c, 'find_habitat_suitability_point', return_value=None):
+                self.c._on_manual_map_point_clicked(QgsPointXY(10.2, 46.05), Qt.MouseButton.LeftButton)
+            self.assertFalse(batch.running)
+            self.assertEqual(layer.getFeature(1)['gl_dettaglio'], MANUAL_REVIEW_DETAIL)
+            self.assertEqual(search.call_count, 1)
+
+            self.dock.btnManualPoint.click()
+            self.c._on_manual_map_point_clicked(QgsPointXY(10.2, 46.05), Qt.MouseButton.LeftButton)
+            self.assertTrue(batch.running)
+            self.assertEqual(batch.held[1], 1)
+            self.assertEqual(layer.getFeature(1)['longitude'], NULL)
+            self.assertEqual(search.call_count, 1)
+            for _ in range(5):
+                batch._tick_review()
+            self.assertEqual(layer.getFeature(1)['gl_stato'], DONE)
+            self.assertIn('area manuale', layer.getFeature(1)['gl_dettaglio'])
+            self.assertEqual(search.call_count, 2)
+            self.assertEqual(batch.held[1], 2)
+            for _ in range(5):
+                batch._tick_review()
+        self.assertFalse(batch.running)
+        self.assertEqual(batch.completed, 2)
+        self.assertEqual(layer.getFeature(2)['gl_stato'], DONE)
 
     def test_batch_stop_keeps_committed_rows_and_can_resume(self):
         from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
@@ -410,6 +593,128 @@ class InterfaceRegression(unittest.TestCase):
                     break
         self.assertEqual([feature['gl_stato'] for feature in layer.getFeatures()], [DONE, DONE, DONE])
         self.assertEqual(handled, ['GL-01', 'GL-02', 'GL-02', 'GL-03'])
+
+    def test_batch_starts_at_selected_row_and_interrupts_stability(self):
+        from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
+        from geolichen.services.solution_stability_service import SolutionStabilityService
+        from geolichen.services.specimen_table_service import DONE, READY, SpecimenTableService
+
+        layer = SpecimenTableService().write([
+            {'gl_id': f'GL-0{index}', 'gl_stato': READY, 'localita': 'Test'}
+            for index in range(1, 5)
+        ], Path(TEMP) / 'batch-selected-start.gpkg')
+        QgsProject.instance().addMapLayer(layer)
+        layer.selectByIds([2])
+        batch = SpecimenBatchDialog(self.c, layer, self.iface.mainWindow())
+        batch.preview.setChecked(False)
+        self.c._batch_dialog = batch
+        handled = []
+
+        def analyse(source, fid):
+            source.selectByIds([fid])
+            handled.append(fid)
+            if handled == [2, 3]:
+                QTimer.singleShot(0, batch.stop.click)
+                nodes = [{'point': index * 100} for index in range(4)]
+                SolutionStabilityService()._dbscan(
+                    nodes, lambda a, b: abs(a - b), 30, checkpoint=self.c._batch_checkpoint)
+                self.fail('Il calcolo deve essere interrotto dallo stop.')
+            return {'gl_stato': DONE, 'longitude': 10.2, 'latitude': 46.05}
+
+        with patch.object(self.c, '_run_specimen_batch_record', side_effect=analyse):
+            batch.start.click()
+            for _ in range(10):
+                APP.processEvents()
+                if not batch.running:
+                    break
+            self.assertFalse(batch.running)
+            self.assertEqual(handled, [2, 3])
+            self.assertEqual(batch.total, 3)
+            self.assertEqual([feature['gl_stato'] for feature in layer.getFeatures()], [READY, DONE, READY, READY])
+            batch.start.click()
+            for _ in range(10):
+                APP.processEvents()
+                if not batch.running:
+                    break
+        self.assertEqual(handled, [2, 3, 3, 4])
+        self.assertEqual([feature['gl_stato'] for feature in layer.getFeatures()], [READY, DONE, DONE, DONE])
+
+    def test_empty_batch_explains_retry_and_respects_selected_start(self):
+        from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
+        from geolichen.services.specimen_batch_service import DISCARDED_DETAIL
+        from geolichen.services.specimen_table_service import DONE, READY, REVIEW, SpecimenTableService
+
+        layer = SpecimenTableService().write([
+            {'gl_id': 'GL-01', 'gl_stato': READY, 'localita': 'Test'},
+            {'gl_id': 'GL-02', 'gl_stato': REVIEW, 'localita': 'Test',
+             'gl_dettaglio': 'Cache e archivio senza una corrispondenza.'},
+            {'gl_id': 'GL-03', 'gl_stato': REVIEW, 'localita': 'Test',
+             'gl_dettaglio': 'Cache e archivio senza una corrispondenza.', 'gl_import_note': 'Controlla la quota'},
+            {'gl_id': 'GL-04', 'gl_stato': REVIEW, 'localita': 'Test',
+             'gl_dettaglio': 'Nessun punto compatibile nell’area di ricerca.'},
+            {'gl_id': 'GL-05', 'gl_stato': REVIEW, 'localita': 'Test'},
+            {'gl_id': 'GL-06', 'gl_stato': DONE, 'localita': 'Test', 'longitude': 10.2, 'latitude': 46.05},
+            {'gl_id': 'GL-07', 'gl_stato': REVIEW, 'localita': 'Test', 'gl_dettaglio': DISCARDED_DETAIL},
+        ], Path(TEMP) / 'batch-empty-scope.gpkg')
+        QgsProject.instance().addMapLayer(layer)
+        layer.selectByIds([2])
+        batch = SpecimenBatchDialog(self.c, layer, self.iface.mainWindow())
+        self.c._batch_dialog = batch
+        batch.retry.setChecked(False)
+        with patch.object(self.c, '_run_specimen_batch_record',
+                          return_value={'gl_stato': REVIEW, 'gl_dettaglio': 'Località da verificare.'}) as analyse:
+            batch.start.click()
+            self.assertFalse(batch.running)
+            self.assertIn('3 campioni da riesaminare', batch.status.text())
+            self.assertIn('Attiva «Riprova', batch.status.text())
+            self.assertEqual(batch.queue_summary.text(),
+                             '6 righe considerate · 0 in coda · 1 con coordinate · 2 da verificare manualmente · 3 da riprovare')
+            analyse.assert_not_called()
+            batch.retry.setChecked(True)
+            batch.start.click()
+            for _ in range(10):
+                APP.processEvents()
+                if not batch.running:
+                    break
+            self.assertFalse(batch.running)
+            self.assertEqual([call.args[1] for call in analyse.call_args_list], [2, 4, 5])
+            self.assertEqual(layer.getFeature(6)['longitude'], 10.2)
+
+    def test_batch_keeps_original_selected_rows_after_pause(self):
+        from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
+        from geolichen.services.specimen_table_service import DONE, READY, SpecimenTableService
+
+        layer = SpecimenTableService().write([
+            {'gl_id': f'GL-0{index}', 'gl_stato': READY, 'localita': 'Test'}
+            for index in range(1, 5)
+        ], Path(TEMP) / 'batch-pause-selection.gpkg')
+        QgsProject.instance().addMapLayer(layer)
+        layer.selectByIds([2, 4])
+        batch = SpecimenBatchDialog(self.c, layer, self.iface.mainWindow())
+        batch.scope.setCurrentIndex(batch.scope.findData('selected_only'))
+        batch.preview.setChecked(False)
+        self.c._batch_dialog = batch
+
+        def analyse(source, fid):
+            source.selectByIds([fid])
+            if fid == 2:
+                batch.pause.click()
+            return {'gl_stato': DONE, 'longitude': 10.2, 'latitude': 46.05}
+
+        with patch.object(self.c, '_run_specimen_batch_record', side_effect=analyse) as run:
+            batch.start.click()
+            for _ in range(10):
+                APP.processEvents()
+                if not batch.running:
+                    break
+            self.assertEqual(batch.status.text(), 'Pausa · 1/2 righe elaborate.')
+            batch.start.click()
+            for _ in range(10):
+                APP.processEvents()
+                if not batch.running:
+                    break
+            self.assertEqual([call.args[1] for call in run.call_args_list], [2, 4])
+            self.assertEqual(batch.status.text(), 'Fine · 2/2 righe elaborate.')
 
     def test_batch_previews_then_commits_or_discards_rank_one(self):
         from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
@@ -465,6 +770,41 @@ class InterfaceRegression(unittest.TestCase):
         accepted, detail = choose_locality(result, 'sentiero tra Passo Rolle e Rifugio Colverde', '')
         self.assertIsNone(accepted)
         self.assertIn('Passo Rolle e Rifugio Colverde', detail)
+
+    def test_south_tyrol_preparation_and_offline_search_preserve_relative_locality(self):
+        from geolichen.models.input_mapping_model import InputMappingModel
+        from geolichen.services.specimen_batch_service import choose_locality
+        from geolichen.services.specimen_table_service import SpecimenTableService, stored_input_fields
+
+        source = QgsVectorLayer('None?field=locality:string&field=verbatimIdentification:string', 'Trascrizioni', 'memory')
+        feature = QgsFeature(source.fields())
+        original = 'Langtauferer Tal E des Reschenpasses, E von Melag, 1920 m'
+        feature.setAttributes([original, 'Testus species'])
+        service = SpecimenTableService()
+        row = service.prepare_row(feature, InputMappingModel(), None, 1)
+        self.assertEqual(row['localita'], 'Vallelunga a est del Passo di Resia, a est di Melago')
+        self.assertEqual(row['localita_originale'], original)
+        self.assertIn('Langtaufers', row['localita_ricerca'])
+        self.assertIn('Melago', row['localita_ricerca'])
+
+        # A table prepared before this release still searches the Italian names.
+        layer = service.write([{**row, 'localita': original}], Path(TEMP) / 'alto-adige.gpkg')
+        QgsProject.instance().addMapLayer(layer)
+        self.dock.cmbRecordLayer.setCurrentIndex(self.dock.cmbRecordLayer.findData(layer.id()))
+        layer.selectByIds([next(layer.getFeatures()).id()])
+        self.c.mapping = InputMappingModel(**stored_input_fields(layer))
+        self.dock.cmbSearchArea.setCurrentText('Italia')
+        self.c.geocoding_service.cache_only = True
+        with patch.object(self.c, '_select_geocoding_candidate_if_needed', return_value=None) as picker, \
+             patch('geolichen.services.osm_geocoding_service.fetch_text') as network:
+            self.c.analyze_selected_record()
+        network.assert_not_called()
+        result = picker.call_args.args[0]
+        self.assertEqual(picker.call_args.kwargs['query_hint'], 'Vallelunga')
+        self.assertTrue({'Vallelunga', 'Melago'}.issubset({candidate['text'] for candidate in result.candidates}))
+        self.assertTrue(all(candidate['properties']['city'] == 'Curon Venosta' for candidate in result.candidates))
+        accepted, _ = choose_locality(result, row['localita'], '', 'Alto Adige', cache_only=True)
+        self.assertIsNone(accepted)
 
     def test_ui_sections_and_existing_bindings(self):
         self.assertFalse(hasattr(self.dock, 'btnConfirmPoint'))
@@ -1253,6 +1593,24 @@ class InterfaceRegression(unittest.TestCase):
         for radius, step in [(250, 10), (250.001, 30), (251, 30), (1000, 30), (1001, 50), (3000, 50), (3001, 100)]:
             self.bind_geometry(metric_buffer(radius))
             self.assertEqual(self.c._get_suitability_grid_step(), step)
+
+    def test_altitude_expansion_never_shrinks_an_extent_driven_mountain_buffer(self):
+        from geolichen.services.geocoding_service import GeocodingResult
+
+        selected = {'text': 'Monte di prova', 'center': [10.2, 46.05],
+                    'bbox': [10.17, 46.045, 10.23, 46.055]}
+        extents = self.c.initial_boundary_service.build_extents(selected, ref_type='mountain_area')
+        self.c.current_resolved_locality = extents['resolved_locality']
+        self.c.current_geocoding_result = GeocodingResult(ok=True, feature=selected)
+        original = extents['search_extent']
+        plan = self.c.current_resolved_locality.search_geometry.metadata['adaptive_buffer_plan']
+        self.assertGreater(plan['selected_radius_m'], 2400)
+        with patch.object(self.c, '_record_altitude_context_for_boundary_expand', return_value={'has_altitude': True}), \
+             patch.object(self.c, '_boundary_contains_altitude_band', side_effect=[False, True]) as sample:
+            expanded = self.c._maybe_expand_mountain_boundary_for_record_altitude(original, None, 'mountain_area')
+        self.assertEqual(sample.call_count, 2)
+        self.assertGreater(expanded.area(), original.area())
+        self.assertEqual(plan['selected_radius_m'], 2700)
 
     def test_buffer_summary_tracks_geometry_and_reset(self):
         self.bind_geometry(metric_buffer(200), 'manual', 200)

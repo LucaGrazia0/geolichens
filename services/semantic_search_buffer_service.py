@@ -7,6 +7,7 @@ rank them and it does not assign Darwin Core uncertainty directly.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
 from typing import Any, Dict, List, Optional
 
 
@@ -65,9 +66,9 @@ class SemanticSearchBufferService:
     STRATEGIES = {
         "peak": {
             "shape": "point_buffer",
-            "radius_m": 150.0,
+            "radius_m": 500.0,
             "min_radius_m": 75.0,
-            "max_radius_m": 400.0,
+            "max_radius_m": 1200.0,
             "osm_query_initial_m": 225.0,
             "osm_query_max_m": 1200.0,
             "allow_altitude_expansion": False,
@@ -78,9 +79,10 @@ class SemanticSearchBufferService:
         },
         "hill": {
             "shape": "area_or_point_buffer",
-            "radius_m": 500.0,
+            "radius_m": 1000.0,
             "min_radius_m": 300.0,
-            "max_radius_m": 800.0,
+            "max_radius_m": 2000.0,
+            "point_extent_margin_m": 250.0,
             "osm_query_initial_m": 750.0,
             "osm_query_max_m": 1200.0,
             "allow_altitude_expansion": False,
@@ -91,9 +93,9 @@ class SemanticSearchBufferService:
         },
         "pass": {
             "shape": "point_buffer",
-            "radius_m": 250.0,
+            "radius_m": 1000.0,
             "min_radius_m": 100.0,
-            "max_radius_m": 600.0,
+            "max_radius_m": 2200.0,
             "osm_query_initial_m": 375.0,
             "osm_query_max_m": 1200.0,
             "allow_altitude_expansion": False,
@@ -107,6 +109,7 @@ class SemanticSearchBufferService:
             "radius_m": 1000.0,
             "min_radius_m": 500.0,
             "max_radius_m": 3000.0,
+            "point_extent_margin_m": 300.0,
             "osm_query_initial_m": 1500.0,
             "osm_query_max_m": 2500.0,
             "allow_altitude_expansion": True,
@@ -122,6 +125,7 @@ class SemanticSearchBufferService:
             "radius_m": 2500.0,
             "min_radius_m": 1200.0,
             "max_radius_m": 5000.0,
+            "point_extent_margin_m": 500.0,
             "osm_query_initial_m": 3750.0,
             "osm_query_max_m": 6000.0,
             "allow_altitude_expansion": False,
@@ -134,7 +138,8 @@ class SemanticSearchBufferService:
             "shape": "elongated_area",
             "radius_m": 1500.0,
             "min_radius_m": 750.0,
-            "max_radius_m": 3000.0,
+            "max_radius_m": 4000.0,
+            "point_extent_margin_m": 500.0,
             "osm_query_initial_m": 2250.0,
             "osm_query_max_m": 3500.0,
             "allow_altitude_expansion": False,
@@ -145,9 +150,10 @@ class SemanticSearchBufferService:
         },
         "generic_locality": {
             "shape": "best_available",
-            "radius_m": 500.0,
+            "radius_m": 1000.0,
             "min_radius_m": 150.0,
-            "max_radius_m": 1500.0,
+            "max_radius_m": 2500.0,
+            "point_extent_margin_m": 250.0,
             "osm_query_initial_m": 750.0,
             "osm_query_max_m": 1200.0,
             "allow_altitude_expansion": False,
@@ -161,6 +167,7 @@ class SemanticSearchBufferService:
             "radius_m": 2000.0,
             "min_radius_m": 1000.0,
             "max_radius_m": 5000.0,
+            "point_extent_margin_m": 0.0,
             "osm_query_initial_m": 5000.0,
             "osm_query_max_m": 8000.0,
             "allow_altitude_expansion": False,
@@ -171,9 +178,9 @@ class SemanticSearchBufferService:
         },
         "trail": {
             "shape": "line_corridor",
-            "radius_m": 150.0,
+            "radius_m": 750.0,
             "min_radius_m": 20.0,
-            "max_radius_m": 300.0,
+            "max_radius_m": 1800.0,
             "line_corridor_radius_m": 150.0,
             "line_corridor_min_m": 20.0,
             "line_corridor_max_m": 300.0,
@@ -190,6 +197,7 @@ class SemanticSearchBufferService:
             "radius_m": 1000.0,
             "min_radius_m": 250.0,
             "max_radius_m": 2500.0,
+            "point_extent_margin_m": 250.0,
             "osm_query_initial_m": 1500.0,
             "osm_query_max_m": 3000.0,
             "allow_altitude_expansion": False,
@@ -200,9 +208,10 @@ class SemanticSearchBufferService:
         },
         "lake": {
             "shape": "polygon_or_filtered_area",
-            "radius_m": 300.0,
+            "radius_m": 1500.0,
             "min_radius_m": 100.0,
-            "max_radius_m": 1000.0,
+            "max_radius_m": 5000.0,
+            "point_extent_margin_m": 500.0,
             "osm_query_initial_m": 900.0,
             "osm_query_max_m": 2200.0,
             "allow_altitude_expansion": False,
@@ -213,9 +222,9 @@ class SemanticSearchBufferService:
         },
         "river": {
             "shape": "line_corridor",
-            "radius_m": 300.0,
+            "radius_m": 750.0,
             "min_radius_m": 50.0,
-            "max_radius_m": 750.0,
+            "max_radius_m": 1800.0,
             "line_corridor_radius_m": 300.0,
             "line_corridor_min_m": 50.0,
             "line_corridor_max_m": 750.0,
@@ -229,9 +238,9 @@ class SemanticSearchBufferService:
         },
         "refuge": {
             "shape": "point_buffer",
-            "radius_m": 150.0,
+            "radius_m": 500.0,
             "min_radius_m": 50.0,
-            "max_radius_m": 400.0,
+            "max_radius_m": 1200.0,
             "osm_query_initial_m": 500.0,
             "osm_query_max_m": 1200.0,
             "allow_altitude_expansion": False,
@@ -242,9 +251,10 @@ class SemanticSearchBufferService:
         },
         "meadow": {
             "shape": "area_or_point_buffer",
-            "radius_m": 600.0,
+            "radius_m": 750.0,
             "min_radius_m": 250.0,
-            "max_radius_m": 1500.0,
+            "max_radius_m": 1800.0,
+            "point_extent_margin_m": 250.0,
             "osm_query_initial_m": 900.0,
             "osm_query_max_m": 1200.0,
             "allow_altitude_expansion": False,
@@ -259,9 +269,10 @@ class SemanticSearchBufferService:
         # "generic_locality" (raggio 500 m, punto/area generica).
         "glacier": {
             "shape": "polygon_or_filtered_area",
-            "radius_m": 500.0,
+            "radius_m": 1000.0,
             "min_radius_m": 200.0,
-            "max_radius_m": 1500.0,
+            "max_radius_m": 2500.0,
+            "point_extent_margin_m": 300.0,
             "osm_query_initial_m": 750.0,
             "osm_query_max_m": 1200.0,
             "allow_altitude_expansion": False,
@@ -272,9 +283,9 @@ class SemanticSearchBufferService:
         },
         "road": {
             "shape": "line_corridor",
-            "radius_m": 150.0,
+            "radius_m": 750.0,
             "min_radius_m": 30.0,
-            "max_radius_m": 400.0,
+            "max_radius_m": 1800.0,
             "line_corridor_radius_m": 150.0,
             "line_corridor_min_m": 30.0,
             "line_corridor_max_m": 400.0,
@@ -288,9 +299,9 @@ class SemanticSearchBufferService:
         },
         "church": {
             "shape": "point_buffer",
-            "radius_m": 100.0,
+            "radius_m": 300.0,
             "min_radius_m": 30.0,
-            "max_radius_m": 300.0,
+            "max_radius_m": 900.0,
             "osm_query_initial_m": 500.0,
             "osm_query_max_m": 1200.0,
             "allow_altitude_expansion": False,
@@ -301,9 +312,9 @@ class SemanticSearchBufferService:
         },
         "ridge": {
             "shape": "line_corridor",
-            "radius_m": 200.0,
+            "radius_m": 750.0,
             "min_radius_m": 50.0,
-            "max_radius_m": 600.0,
+            "max_radius_m": 1800.0,
             "line_corridor_radius_m": 200.0,
             "line_corridor_min_m": 50.0,
             "line_corridor_max_m": 600.0,
@@ -448,16 +459,10 @@ class SemanticSearchBufferService:
         feature_type,
         *,
         source_accuracy_m=None,
+        source_extent_radius_m=None,
         source_kind="geocoder_point",
     ):
-        """Return a conservative adaptive radius for point-based strategies.
-
-        Phase 15.3.1 is deliberately limited to point buffers.  OSM points keep
-        the semantic base radius because their coordinate precision does not
-        describe the real-world extent of the named locality.  Geocoder point
-        fallbacks may expand to an explicit provider accuracy/radius, always
-        clamped by the semantic minimum and maximum.
-        """
+        """Size a circle using the semantic base, accuracy and areal extent."""
         canonical, strategy = self.strategy_for(feature_type)
         _, base_radius = self.radius_for(canonical)
         selected = float(base_radius)
@@ -470,19 +475,27 @@ class SemanticSearchBufferService:
                 accuracy = float(source_accuracy_m) if source_accuracy_m is not None else None
             except Exception:
                 accuracy = None
-            if accuracy is not None and accuracy > 0:
-                requested = max(float(base_radius), accuracy)
-                selected = max(float(strategy["min_radius_m"]), requested)
-                selected = min(float(strategy["max_radius_m"]), selected)
+            if accuracy is not None and math.isfinite(accuracy) and accuracy > 0:
+                selected = max(selected, accuracy)
                 reasons.append(f"provider_accuracy_m={accuracy:g}")
-                if selected > float(base_radius):
+                if selected > base_radius:
                     reasons.append("expanded_to_provider_accuracy")
-                elif accuracy > float(strategy["max_radius_m"]):
-                    reasons.append("provider_accuracy_clamped_to_semantic_max")
-                else:
-                    reasons.append("semantic_base_radius_retained")
             else:
                 reasons.append("provider_accuracy_unavailable")
+            margin = strategy.get("point_extent_margin_m")
+            if (margin is not None and source_extent_radius_m is not None
+                    and math.isfinite(source_extent_radius_m) and source_extent_radius_m > 0.0):
+                reasons.append(f"source_extent_radius_m={source_extent_radius_m:g}")
+                reasons.append(f"source_extent_margin_m={margin:g}")
+                extent_radius = source_extent_radius_m + margin
+                if extent_radius > selected:
+                    reasons.append("expanded_to_source_extent")
+                    selected = extent_radius
+            maximum = float(strategy["max_radius_m"])
+            if selected > maximum:
+                reasons.append("point_radius_capped")
+                selected = maximum
+            if selected == base_radius:
                 reasons.append("semantic_base_radius_retained")
 
         changed = abs(float(selected) - float(base_radius)) > 1e-9

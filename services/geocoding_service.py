@@ -673,6 +673,14 @@ class GeocodingService:
             tried.append(("municipality", municipality_result.query))
 
         if locality_parse_result is not None:
+            for candidate in getattr(locality_parse_result, 'catalogue_candidates', ()):
+                lon, lat = candidate['center']
+                if self.bbox and not (self.bbox[0] <= lon <= self.bbox[2] and self.bbox[1] <= lat <= self.bbox[3]):
+                    continue
+                candidate['_geolichen_score'] = self._feature_score(
+                    candidate, candidate['text'], candidate['_geolichen_ref_type'],
+                    municipality_hint, municipality_center)
+                all_candidates.append(candidate)
             refs = locality_parse_result.best_references()
             for ref in refs:
                 if ref.ref_type == "municipality" and municipality_value:

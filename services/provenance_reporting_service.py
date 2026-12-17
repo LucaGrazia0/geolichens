@@ -368,6 +368,10 @@ class ProvenanceReportingService:
         ))
 
         original_extent = self._context_value(locality_context, "original_locality_extent", None)
+        resolved = self._context_value(locality_context, "resolved_locality")
+        search = getattr(resolved, "search_geometry", None)
+        search_metadata = getattr(search, "metadata", {})
+        radius_plan = search_metadata.get("adaptive_buffer_plan") or {}
         boundary_source = self._context_value(locality_context, "boundary_source", "")
         geometry_method = self._context_value(locality_context, "locality_geometry_method", "")
         sources.append(self._source_row(
@@ -468,6 +472,14 @@ class ProvenanceReportingService:
             "Completato" if self._present(original_extent) else "Non disponibile",
             geometry_method or self._context_value(locality_context, "search_strategy", "")
         ))
+        if radius_plan:
+            radius = radius_plan["selected_radius_m"]
+            status = ("Verifica richiesta" if "point_radius_capped" in radius_plan["reasons"] else "Completato")
+            decision_log.append(self._step(
+                "Raggio del buffer automatico", status,
+                f'{radius:g} m · {radius_plan["canonical_type"]} · base {radius_plan["base_radius_m"]:g} m '
+                f'· regole {search_metadata.get("radius_policy_version", "—")}',
+            ))
 
         offset_applied = bool(self._context_value(locality_context, "locality_geometry_applied", False))
         requires_verification = bool(self._context_value(locality_context, "locality_geometry_requires_verification", False))
@@ -634,6 +646,8 @@ class ProvenanceReportingService:
                 "classification_confidence": classification_confidence or 0.0,
                 "geometry_method": geometry_method,
                 "requires_verification": requires_verification,
+                "automatic_radius_policy_version": search_metadata.get("radius_policy_version"),
+                "automatic_radius_plan": dict(radius_plan),
             },
             "darwin_core": {key: uncertainty_info.get(key) for key in (
                 "decimalLatitude", "decimalLongitude", "geodeticDatum",

@@ -159,6 +159,8 @@ class HabitatSuitabilityService:
         def phase(operation, **completed):
             if _advance_phase is not None:
                 _advance_phase(operation, **completed)
+            if _checkpoint is not None:
+                _checkpoint()
 
         phase("ecologia_griglia")
         if buffer_geom is None or buffer_geom.isEmpty():
@@ -701,6 +703,7 @@ class HabitatSuitabilityService:
             best_point=best.get("point") if best else None,
             grid_step_m=grid_step_m,
             locality_context=locality_context,
+            checkpoint=_checkpoint,
         ) if _compute_uncertainty else {}
         # FASE 7.5: rende visibili nel layer di output i metadati della
         # classificazione e del corrected center, senza influenzare il ranking.

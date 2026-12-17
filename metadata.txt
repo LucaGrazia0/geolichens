@@ -1,7 +1,7 @@
 [general]
 name=GeoLichen
 description=Ecologically assisted georeferencing of historical lichen records in Italy.
-version=15.6.71
+version=15.6.79
 qgisMinimumVersion=3.40
 qgisMaximumVersion=4.2
 author=Luca Grazia
@@ -21,7 +21,14 @@ tags=lichens,georeferencing,biodiversity,ecology,uncertainty,italy
 experimental=True
 deprecated=False
 hasProcessingProvider=False
-changelog=15.6.71 - Punto più probabile in sequenza con anteprima e ricerca dei toponimi d’erbario.
+changelog=15.6.78 - La sequenza spiega quando le righe scelte non hanno campioni in coda.
+    15.6.77 - Avvio dalla riga selezionata e stop della sequenza durante il calcolo.
+    15.6.76 - Ripresa automatica della sequenza dopo la definizione dell’area manuale.
+    15.6.75 - Traduzione dei toponimi altoatesini e ricerca nel repertorio bilingue offline.
+    15.6.74 - La sequenza prosegue dopo il download dei layer e consente di passare agli strumenti manuali.
+    15.6.73 - Annulla sequenza ferma l’analisi durante la scelta della località.
+    15.6.72 - Corretto il primo avvio dell’analisi in sequenza.
+    15.6.71 - Punto più probabile in sequenza con anteprima e ricerca dei toponimi d’erbario.
     15.6.70 - Prepara la tabella con le colonne del modello di erbario.
     15.6.69 - Estrae le informazioni dei cartellini dal testo presente in tutte le colonne.
     15.6.68 - Controlla gli abbinamenti prima dell’anteprima e permette di ripristinare quelli suggeriti.

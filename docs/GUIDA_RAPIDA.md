@@ -106,6 +106,8 @@ Il primo download dell’area può richiedere tempo; le analisi successive riusa
 
 Se il luogo non viene trovato o l'area è sbagliata, segui [ricerca approfondita e strumenti manuali](https://github.com/LucaGrazia0/geolichens/blob/main/docs/PROBLEMI_E_SOLUZIONI.md#localita). Puoi definire un punto con raggio o una linea con distanza laterale, usando una fonte cartografica attendibile.
 
+Il cerchio di ricerca si adatta al tipo di località. Per un lago può estendersi oltre le rive usando le dimensioni fornite dal geocoder. [Raggi e regole del buffer automatico](MANUALE_UTENTE.md#regole-del-buffer-automatico).
+
 L'**analisi ecologica** crea una griglia nell'area, legge i dati disponibili per ogni punto e li confronta con cartellino e profilo della specie: per esempio quota, substrato, litologia e contesto ambientale. Combina Geografia, Terreno, Ambiente e Accessibilità in un punteggio **GSS**, poi ordina i candidati. La stella dorata indica il **rank 1**. I dati mancanti limitano il confronto; il punteggio non è una probabilità di aver trovato il luogo reale.
 
 ![La stella dorata distingue il rank 1 dagli altri candidati](immagini/04_rank1.png)
@@ -178,9 +180,11 @@ Le trascrizioni con intestazioni come `specimenID`, `verbatimIdentification`, `l
 
 Le coordinate trascritte restano in colonne separate dalle stime. GeoLichen legge i gradi, minuti e secondi quando sono univoci e può convertire UTM con zona e datum WGS84 espliciti. Le righe con coordinate riportate vanno in revisione prima di una nuova stima. Il campo `gl_import_note` indica anche le quote con unità o formato da chiarire.
 
-Seleziona il GeoPackage in **Tabella record** e apri **Analisi ecologica → Punto più probabile · Analisi in sequenza**. Premi **Avvia / Riprendi** per calcolare il rank 1 e salvare coordinate, quota DEM, GSS e incertezze, una riga alla volta. Puoi usare tutta la coda o le sole righe selezionate. L’opzione **Riprova le località che la coda precedente non ha risolto** include i precedenti tentativi di ricerca, lasciando in revisione i cartellini con avvisi di importazione.
+Seleziona il GeoPackage in **Tabella record** e apri **Analisi ecologica → Punto più probabile · Analisi in sequenza**. Premi **Avvia / Riprendi** per calcolare il rank 1 e salvare coordinate, quota DEM, GSS e incertezze, una riga alla volta. La sequenza parte dalla riga selezionata e segue l’ordine dei campioni nella preparazione. Puoi anche scegliere **Solo le righe selezionate** o **Tutta la tabella**. L’opzione **Riprova i campioni rimasti da verificare** include i campioni senza esito. Quando avvii la sequenza, il riepilogo indica quante righe rientrano nella scelta, quante sono in coda, quante hanno già coordinate e quante richiedono una verifica manuale. I cartellini con avvisi di importazione e i risultati scartati richiedono una verifica manuale.
 
-L’anteprima di cinque secondi mostra il punto e l’incertezza prima del salvataggio. **Pausa dopo il campione** salva il risultato corrente e ferma la coda. **Scarta risultato** lascia il campione **Da verificare** e ferma la coda. **Interrompi il campione** lascia la riga disponibile per un nuovo tentativo al primo punto di controllo. Una richiesta di rete già avviata può dover terminare prima di raggiungere quel punto.
+L’anteprima di cinque secondi mostra il punto e l’incertezza prima del salvataggio. **Pausa dopo il campione** salva il risultato corrente e ferma la coda. **Scarta risultato** lascia il campione **Da verificare** e ferma la coda. **Stop sequenza** interrompe il campione corrente e conserva i risultati già salvati. Una richiesta di rete già in corso può dover terminare prima che lo stop venga applicato.
+
+Con **Passa al manuale**, disegna un punto con buffer o una linea con offset. GeoLichen calcola il rank 1 nell’area disegnata e prosegue al salvataggio. Se i filtri escludono tutti i candidati, la sequenza resta sul campione e puoi correggere l’area o confermare un punto manualmente.
 
 Il servizio Photon pubblico usa cache e archivio delle località confermate durante la sequenza. Un endpoint Photon privato configurato può effettuare ricerche online. Attiva **Chiedi conferma per le località dubbie** per scegliere un candidato dal selettore o cercare un nome online per il campione corrente. I nomi alternativi e i riferimenti geografici del cartellino aiutano a trovare le località. Le descrizioni di un sentiero tra due luoghi propongono gli estremi per la verifica in mappa. Per riprendere dopo una correzione in tabella, imposta `gl_stato` su `In coda`.
 

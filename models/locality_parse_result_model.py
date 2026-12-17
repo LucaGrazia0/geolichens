@@ -18,6 +18,7 @@ class LocalityParseResultModel:
     references: List[LocalityReference] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     administrative_hint: str = ""
+    catalogue_candidates: List[dict] = field(default_factory=list)
 
     def get_first_by_type(self, ref_type: str) -> Optional[LocalityReference]:
         for ref in self.references:

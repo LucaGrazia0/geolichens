@@ -86,7 +86,7 @@ class SubstrateResolutionRegression(unittest.TestCase):
 class FullStability(SolutionStabilityService):
     """Independent all-pairs reference; no compact-cluster shortcut."""
 
-    def _dbscan(self, nodes, distance_func, eps_m, min_samples=2):
+    def _dbscan(self, nodes, distance_func, eps_m, min_samples=2, checkpoint=None):
         neighbours = []
         for node in nodes:
             near = []

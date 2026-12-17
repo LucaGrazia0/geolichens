@@ -291,7 +291,7 @@ GERMAN_PASS = re.compile(r"\b(" + NAME_WORD + r")[-– ](?:Pa(?:ss|ß)|Joch)\b")
 LOCAL_NAME_ALIAS = re.compile(r"\s*\((" + NAME_WORD + r"(?:\s+" + NAME_WORD + r"){0,3})\)")
 ADMIN_REGION = {
     'Friuli-Venezia Giulia': r'Friuli(?:\s*[-–]\s*Venezia Giulia)?|Friaul',
-    'Alto Adige': r'Alto Adige|Südtirol(?:er)?|South Tyrol',
+    'Alto Adige': r'Alto Adige|Südtirol(?:er)?|South Tyrol|altoatesin[aeio]',
     'Trentino': r'Trentino(?!\s*[-–]\s*Alto Adige)',
     'Veneto': r'Veneto',
     'Lombardia': r'Lombardia|Lombardy',

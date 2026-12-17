@@ -30,6 +30,10 @@ class ReleaseSafety(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'SQLite format 3\x00fixture')
+        for name in builder.PUBLIC_TEXT_DATA_FILES:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('{"rows":[]}', encoding='utf-8')
         (self.root / 'metadata.txt').write_text('''[general]
 name=Fixture
 version=1.0

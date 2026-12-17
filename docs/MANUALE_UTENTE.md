@@ -1,6 +1,6 @@
 # GeoLichen - Manuale utente
 
-**Versione del plugin:** 15.6.71
+**Versione del plugin:** 15.6.79
 
 **Edizione del manuale:** 2.3 - 1 dicembre 2026
 
@@ -269,9 +269,39 @@ Per un DEM preserva il CRS e il riferimento altimetrico documentati. La quota ve
 4. Osserva sulla mappa l'area di ricerca ottenuta e confrontala con cartellino e cartografia.
 5. Controlla il riepilogo di superficie del buffer, raggio di riferimento e passo della griglia.
 
-Tutte le località ricercate usano un buffer circolare metrico sul punto scelto, anche laghi e aree: il contorno o il rettangolo del geocoder non diventano l’area di ricerca. Il raggio dipende dal tipo di località; per laghi e laghetti è 300 m.
+Tutte le località ricercate usano un buffer circolare metrico sul punto scelto. Il raggio iniziale dipende dal tipo di località e, per le aree estese, può crescere in base al rettangolo restituito dal geocoder. Per esempio, un passo parte da 1.000 m e un lago da 1.500 m. [Regole e raggi per ogni tipo di località](#regole-del-buffer-automatico).
 
 La posizione proposta dal geocoder identifica un elemento geografico; non dimostra da sola la posizione di raccolta. Il punteggio della scelta della località non è il GSS ecologico dei candidati.
+
+### Regole del buffer automatico
+
+La tabella si applica alla ricerca singola e alle analisi ecologiche guidate, automatiche e in sequenza. I valori sono impostazioni operative in metri. Per ripetere una ricerca servono lo stesso cartellino, la stessa località selezionata e gli stessi dati del geocoder.
+
+| Tipo di località | Raggio base (m) | Raggio iniziale massimo (m) | Margine dal rettangolo (m) |
+| --- | ---: | ---: | ---: |
+| Comune | 2.000 | 5.000 | 0 |
+| Massiccio o gruppo montuoso | 2.500 | 5.000 | 500 |
+| Valle | 1.500 | 4.000 | 500 |
+| Lago, laghetto o bacino | 1.500 | 5.000 | 500 |
+| Monte o versante del monte | 1.000 | 3.000 | 300 |
+| Collina, colle, dosso o poggio | 1.000 | 2.000 | 250 |
+| Passo, forcella, sella o bocchetta | 1.000 | 2.200 | — |
+| Bosco o foresta | 1.000 | 2.500 | 250 |
+| Ghiacciaio | 1.000 | 2.500 | 300 |
+| Località generica | 1.000 | 2.500 | 250 |
+| Prato, pianoro o alpeggio | 750 | 1.800 | 250 |
+| Torrente, rio, fiume o canale | 750 | 1.800 | — |
+| Sentiero o mulattiera | 750 | 1.800 | — |
+| Strada | 750 | 1.800 | — |
+| Cresta o crinale | 750 | 1.800 | — |
+| Cima o vetta | 500 | 1.200 | — |
+| Rifugio, bivacco, malga o baita | 500 | 1.200 | — |
+| Chiesa, cappella, santuario o oratorio | 300 | 900 | — |
+
+1. GeoLichen identifica il tipo usando il cartellino. Per un riferimento comunale usa la regola del comune. Se il cartellino è generico, considera il nome del risultato scelto e il tipo riconosciuto dalla ricerca.
+2. Prende il massimo tra raggio base, accuratezza metrica esplicita del geocoder e, dove la tabella indica un margine, distanza dal punto scelto all’angolo più lontano del rettangolo più quel margine. Usa il rettangolo se è valido e contiene il punto. Applica poi il limite indicato in tabella.
+3. Costruisce il cerchio in metri nella zona UTM del punto scelto. Se il limite riduce il raggio richiesto, il pannello invita a verificare la copertura sulla mappa. Per riferimenti montani con quota sul cartellino, la verifica sul DEM può provare raggi maggiori tra 1.500, 1.800, 2.100, 2.400, 2.700 e 3.000 m quando la quota non compare nell’area iniziale.
+4. L’analisi ecologica campiona l’area alla risoluzione adatta al raggio e raffina localmente quando il punteggio lo richiede. Il raggio di ricerca definisce quali punti analizzare. L’incertezza del punto segue il suo calcolo dedicato. [Calcolo degli score e dell’incertezza](SCORE_E_INCERTEZZE.md).
 
 ### Se l'area non è adatta
 

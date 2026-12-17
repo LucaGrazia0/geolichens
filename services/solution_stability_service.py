@@ -18,6 +18,7 @@ class SolutionStabilityService:
         distance_func,
         model_radius_m=None,
         grid_step_m=None,
+        checkpoint=None,
     ):
         rows = list(features_data or [])
         center_score = self._float(center_score, 0.0)
@@ -66,6 +67,7 @@ class SolutionStabilityService:
             distance_func=distance_func,
             eps_m=cluster_eps_m,
             min_samples=2,
+            checkpoint=checkpoint,
         )
         selected_label = labels[0]
         if selected_label < 0:
@@ -193,7 +195,7 @@ class SolutionStabilityService:
             "ssi_reference_m": round(reference_m, 1),
         }
 
-    def _dbscan(self, nodes, distance_func, eps_m, min_samples=2):
+    def _dbscan(self, nodes, distance_func, eps_m, min_samples=2, checkpoint=None):
         """DBSCAN minimale, senza dipendenze esterne, adatto ai candidati QGIS."""
         count = len(nodes)
         # Exact DBSCAN shortcut: with min_samples=2 (self included), every
@@ -217,6 +219,8 @@ class SolutionStabilityService:
             result = []
             point = nodes[index]["point"]
             for other_index, other in enumerate(nodes):
+                if checkpoint is not None and other_index % 128 == 0:
+                    checkpoint()
                 try:
                     distance = distance_func(point, other["point"])
                 except Exception:

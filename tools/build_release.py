@@ -25,12 +25,14 @@ ASSET_FILES = {"gui/icons/locality_centroid.png"}
 ASSET_FILES.update({f"docs/immagini/{name}.png" for name in (
     '01_pannello', '02_campi', '03_sentieri', '04_rank1', '05_centroide')})
 PUBLIC_DATA_FILES = {"resources/fitoclima_mase.gpkg"}
+PUBLIC_TEXT_DATA_FILES = {"resources/toponimi_alto_adige.json"}
 MAX_BYTES = 25_000_000
 
 
 def source_files():
     """Use an allowlist so local datasets and build products cannot leak in."""
-    candidates = [ROOT / name for name in ROOT_FILES | ASSET_FILES | PUBLIC_DATA_FILES]
+    required = ROOT_FILES | ASSET_FILES | PUBLIC_DATA_FILES | PUBLIC_TEXT_DATA_FILES
+    candidates = [ROOT / name for name in required]
     for folder in sorted(SOURCE_DIRS):
         base = ROOT / folder
         if base.is_symlink():
@@ -43,7 +45,7 @@ def source_files():
                                     for i in range(1, len(relative.parts) + 1))
                 or any(part.startswith(".") or part == "__pycache__" for part in relative.parts)):
             continue
-        if relative.as_posix() in ROOT_FILES | ASSET_FILES | PUBLIC_DATA_FILES:
+        if relative.as_posix() in required:
             files.append(path)
         elif relative.parts[0] in SOURCE_DIRS and path.suffix in TEXT_SUFFIXES:
             files.append(path)
@@ -63,7 +65,7 @@ def validate(files, preview=False):
     meta = parser["general"]
     errors = []
     names = {p.relative_to(ROOT).as_posix() for p in files}
-    for name in ROOT_FILES | ASSET_FILES | PUBLIC_DATA_FILES:
+    for name in ROOT_FILES | ASSET_FILES | PUBLIC_DATA_FILES | PUBLIC_TEXT_DATA_FILES:
         if name not in names:
             errors.append(f"Missing required file: {name}")
     for key in ("name", "description", "version", "qgisMinimumVersion",

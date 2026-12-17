@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -413,7 +414,7 @@ class OsmGeocodingRegression(unittest.TestCase):
         center.transform(transform)
         self.assertLess(search.centroid().distance(center), 0.001)
         for vertex in search.vertices():
-            self.assertAlmostEqual(QgsGeometry.fromPointXY(QgsPointXY(vertex)).distance(center), 300, places=3)
+            self.assertAlmostEqual(QgsGeometry.fromPointXY(QgsPointXY(vertex)).distance(center), 1500, places=3)
         self.assertFalse(resolved.provenance['osm_search_geometry_used'])
         self.assertEqual(resolved.search_geometry.metadata['resolution_order'], 'circular_locality_policy')
 
@@ -423,20 +424,66 @@ class OsmGeocodingRegression(unittest.TestCase):
         with patch.object(service.osm_search_geometry_service, 'resolve') as lookup:
             extents = service.build_extents(feature, ref_type='hydro')
         lookup.assert_not_called()
-        self.assertIn('point_buffer', extents['search_extent_strategy'])
+        self.assertEqual('semantic_lake_point_buffer_1500m', extents['search_extent_strategy'])
         self.assertTrue(extents['search_extent'].isGeosValid())
+
+    def test_sauris_circle_contains_lake_envelope_and_margin(self):
+        from geolichen.services.provenance_reporting_service import ProvenanceReportingService
+
+        service = InitialBoundaryService()
+        # Photon evidence for the selected OSM reservoir, from the profile cache.
+        feature = {'text': 'Lago di Sauris', 'center': [12.7150917, 46.4491864],
+                   'bbox': [12.6960461, 46.442283, 12.7366798, 46.4560712]}
+        extents = service.build_extents(feature, ref_type='hydro')
+        metadata = extents['resolved_locality'].search_geometry.metadata
+        radius = metadata['adaptive_buffer_plan']['selected_radius_m']
+        self.assertIn('expanded_to_source_extent', metadata['adaptive_buffer_plan']['reasons'])
+        self.assertEqual(radius, metadata['adaptive_search_geometry_result']['point_radius_m'])
+        self.assertGreater(radius, 2300)
+        self.assertLess(radius, 2500)
+        center = QgsPointXY(*feature['center'])
+        metric = local_metric_crs(center)
+        transform = QgsCoordinateTransform(QgsCoordinateReferenceSystem('EPSG:4326'), metric, QgsProject.instance())
+        extent = QgsGeometry.fromRect(QgsRectangle(*feature['bbox']))
+        extent.transform(transform)
+        center_m = QgsGeometry.fromPointXY(transform.transform(center))
+        farthest = max(center_m.distance(QgsGeometry.fromPointXY(QgsPointXY(vertex))) for vertex in extent.vertices())
+        self.assertAlmostEqual(radius - farthest, 500, places=3)
+        self.assertTrue(extents['search_extent'].contains(extents['documented_extent']))
+        context = SimpleNamespace(resolved_locality=extents['resolved_locality'])
+        report = ProvenanceReportingService().build_provenance({}, [], locality_context=context)
+        self.assertEqual(report['locality']['automatic_radius_plan']['selected_radius_m'], radius)
+        self.assertEqual(report['locality']['automatic_radius_policy_version'], '15.6.79')
+
+    def test_areal_extent_respects_cap_and_ignores_envelopes_away_from_anchor(self):
+        service = InitialBoundaryService()
+        feature = {'text': 'Lago di prova', 'center': [10.474471, 46.1997007],
+                   'bbox': [10.30, 46.18, 10.60, 46.22]}
+        extents = service.build_extents(feature, ref_type='hydro')
+        plan = extents['resolved_locality'].search_geometry.metadata['adaptive_buffer_plan']
+        self.assertEqual(plan['selected_radius_m'], 5000)
+        self.assertIn('point_radius_capped', plan['reasons'])
+        feature.update(bbox=[10.50, 46.19, 10.55, 46.23], accuracy_m=1600)
+        extents = service.build_extents(feature, ref_type='hydro')
+        plan = extents['resolved_locality'].search_geometry.metadata['adaptive_buffer_plan']
+        self.assertEqual(plan['selected_radius_m'], 1600)
+        self.assertNotIn('expanded_to_source_extent', plan['reasons'])
 
     def test_all_locality_types_use_semantic_circles_and_preserve_documentary_extent(self):
         service = InitialBoundaryService()
         for name, ref_type, radius in (
                 ('Bosco di prova', 'forest_area', 1000), ('Valle di prova', 'valley', 1500),
-                ('Passo di prova', 'pass', 250), ('Cima di prova', 'summit_peak', 150),
-                ('Monte di prova', 'mountain_area', 1000), ('Torrente di prova', 'hydro', 300),
-                ('Comune di prova', 'municipality', 2000), ('Rifugio di prova', 'refuge_malga', 150),
-                ('Sentiero di prova', 'trail', 150), ('Luogo di prova', 'locality', 500)):
+                ('P.so Rolle', 'pass', 1000), ('Cima di prova', 'summit_peak', 500),
+                ('Monte di prova', 'mountain_area', 1000), ('Torrente di prova', 'hydro', 750),
+                ('Comune di prova', 'municipality', 2000), ('Rifugio di prova', 'refuge_malga', 500),
+                ('Sentiero di prova', 'trail', 750), ('Luogo di prova', 'locality', 1000),
+                ('Poggio di prova', 'hill', 1000), ('Massiccio di prova', 'mountain_group', 2500),
+                ('Alpeggio di prova', 'meadow', 750), ('Ghiacciaio di prova', 'glacier', 1000),
+                ('Strada di prova', 'road', 750), ('Cappella di prova', 'church', 300),
+                ('Cresta di prova', 'ridge', 750)):
             with self.subTest(name=name):
                 feature = {'text': name, 'center': [10.475, 46.195],
-                           'bbox': [10.47, 46.19, 10.48, 46.20]}
+                           'bbox': [10.473, 46.193, 10.477, 46.197]}
                 with patch.object(service.osm_search_geometry_service, 'resolve') as lookup:
                     extents = service.build_extents(feature, ref_type=ref_type)
                 lookup.assert_not_called()

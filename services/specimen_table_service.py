@@ -12,6 +12,7 @@ from qgis.core import (
 )
 
 from ..core.locality_names import normalize_name
+from ..core.south_tyrol_toponyms import localize_south_tyrol
 from ..core.qgis_compat import FieldType
 from . import herbarium_transcription_service as herbarium
 from .field_mapper_service import FieldMapperService
@@ -26,6 +27,7 @@ INPUT_FIELDS = {
     'tree_type': 'forofita', 'elevation': 'quota', 'notes': 'note_ecologiche',
 }
 REVIEW = 'Da verificare'
+MANUAL_REVIEW_DETAIL = 'Georeferenziazione manuale richiesta.'
 READY = 'In coda'
 DONE = 'Calcolato'
 FAILED = 'Errore'
@@ -330,6 +332,9 @@ class SpecimenTableService:
                 area, sources['area_cartellino'] = 'Carso triestino', locality_field
         if area:
             values['localita'] = locality_without_area(values['localita'], area)
+        values['localita'], bilingual_names, _ = localize_south_tyrol(
+            values['localita'], f'{area}, {original_locality}')
+        values['comune'], _, _ = localize_south_tyrol(values['comune'], f'{area}, {original_locality}')
         notes = values['note_ecologiche']
         if (fields['note_ecologiche'] or '').casefold() == 'occurrenceremarks':
             notes = ''
@@ -351,6 +356,8 @@ class SpecimenTableService:
         translation = ''
         if any(herbarium.partial_ecology(value) for value in (values['substrato'], habitat)):
             translation = 'Terminologia ecologica tradotta in parte'
+        elif bilingual_names:
+            translation = 'Toponimi confrontati con la cartografia provinciale dell’Alto Adige'
         elif (original_substrate, original_habitat, original_locality) != (values['substrato'], habitat, values['localita']):
             translation = 'Terminologia riconosciuta e normalizzata'
         def verbatim(key, original):
@@ -369,7 +376,8 @@ class SpecimenTableService:
                       occurrenceRemarks=by_name.get('occurrenceremarks', ''),
                       immagine_cartellino=by_name.get('imagename', ''), taxon_originale=verbatim('taxon', original_taxon),
                       taxon_revisione=revision, localita_originale=original_locality,
-                      localita_ricerca=' | '.join(herbarium.search_references(values['localita'])),
+                      localita_ricerca=' | '.join(dict.fromkeys((*bilingual_names,
+                                                               *herbarium.search_references(values['localita'])))),
                       substrato_originale=verbatim('substrato_originale', original_substrate),
                       habitat_originale=verbatim('habitat_originale', original_habitat),
                       habitat_cartellino=habitat, quota_originale=verbatim('quota_originale', original_quota),

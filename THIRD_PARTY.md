@@ -62,6 +62,10 @@ The MIT grant covers the original GeoLichen code and does not change QGIS/PyQt o
 Previously distributed GPL releases retain their original terms. Version 15.6.41 adds the author's MIT grant for the original code.
 
 
+## Toponimi dell’Alto Adige
+
+`resources/toponimi_alto_adige.json` contiene i riferimenti con denominazione italiana del dataset cartografico toponomastico della Provincia autonoma di Bolzano. GeoLichen conserva i nomi alternativi, converte le coordinate in WGS84 e usa i punti come riferimenti documentari. [Dataset cartografico toponomastico](https://natura-territorio.provincia.bz.it/it/dataset-toponomastico-cartografico-provinciale) · [Condizioni CC0](https://natura-territorio.provincia.bz.it/it/download-e-webgis). Le varianti documentate di Vallelunga, Melago e Passo di Resia derivano da fonti territoriali. [Vallelunga e Melago](https://www.suedtirol.info/en/en/experiences-and-events/plp-experiences/experiences-south-tyrol/pdp-experience.smgpoi227061a349dc3189333c8ee6873d672d.langtauferer-panoramic-trail.s-valentino--st--valentin) · [Passo Resia](https://www.suedtirol.info/en/en/information/mobility/traffic-restrictions/reschenpass-passo-resia).
+
 ## Carta fitoclimatica d’Italia
 
 Lo ZIP include `resources/fitoclima_mase.gpkg`, una copia della Carta fitoclimatica d’Italia del Geoportale Nazionale MASE, convertita in GeoPackage e salvata come `fitoclima_mase`. Proprietario MASE, autore CNR – Istituto di ecologia e idrologia forestale, scala 1:250.000. La carta è distribuita con licenza CC BY 4.0. [Metadati RNDT](https://geodati.gov.it/geoportale/visualizzazione-metadati/scheda-metadati?metadataid=m_amte:299FN3:2b8ed8fd-6ae1-4594-cd25-405c36569685) · [Testo della licenza](https://creativecommons.org/licenses/by/4.0/).

@@ -9,15 +9,17 @@ from .herbarium_transcription_service import (
     administrative_context, locality_without_administration, matches_administration, route_references,
 )
 from .specimen_table_service import (
-    FAILED, READY, RECORD_METADATA, RESULT_FIELDS, REVIEW, STRINGS, TEMPLATE_FIELDS, TEMPLATE_NAMES,
+    DONE, FAILED, READY, RECORD_METADATA, RESULT_FIELDS, REVIEW, STRINGS, TEMPLATE_FIELDS, TEMPLATE_NAMES,
 )
 
 
-RELATIVE = re.compile(r'\b(?:presso|lungo|tra|fra|vicino|sopra|sotto|verso|dintorni|margine|pendici|'
+RELATIVE = re.compile(r'\b(?:presso|lungo|tra|fra|vicino|sopra|sotto|oltre|verso|dintorni|margine|pendici|pendii|'
                       r'versante|sentiero|mulattiera|secus|zwischen|ober|unter|sud|nord|est|ovest|'
                       r'westlich|östlich|nördlich|südlich|exponierte|exposed|near|above|below)\b|\d|[;,?()]', re.I)
 GENERIC = re.compile(r'^(?:s\.?l\.?|n\.?d\.?|null|nessuna località|località ignota|località non indicata|'
                      r'area sconosciuta|estero|italia|italy|italien|alpi|montagna|bosco|sentiero)$', re.I)
+RETRY = 'Riprova'
+DISCARDED_DETAIL = 'Risultato scartato dall’operatore.'
 
 
 def locality_preflight(locality, municipality='', area=''):
@@ -69,7 +71,8 @@ def choose_locality(result, locality, municipality, area='', *, cache_only=False
 def _matches_context(candidate, town, province, region):
     props = candidate.get('properties') or {}
     match = candidate.get('_geolichen_municipality_match')
-    if (match == 'outside' or set(candidate.get('place_type') or ()) & {'municipality', 'region', 'street'}
+    if (candidate.get('_geolichen_reference_only') or match == 'outside'
+            or set(candidate.get('place_type') or ()) & {'municipality', 'region', 'street'}
             or props.get('osm_key') in ('office', 'highway', 'railway', 'boundary')
             or props.get('osm_value') == 'townhall'):
         return False
@@ -103,19 +106,14 @@ def save_result(layer, feature_id, values):
         raise
 
 
-def needs_processing(feature, retry_localities=False):
+def batch_queue_status(feature):
     state = feature['gl_stato']
     x, y = feature['longitude'], feature['latitude']
     if not (QgsVariantUtils.isNull(x) and QgsVariantUtils.isNull(y)):
-        return False
-    if state in (READY, FAILED):
-        return True
-    if not retry_localities or state != REVIEW:
-        return False
-    note, detail = feature['gl_import_note'], feature['gl_dettaglio']
+        return DONE if not (QgsVariantUtils.isNull(x) or QgsVariantUtils.isNull(y)) else REVIEW
+    note = feature['gl_import_note']
     if not QgsVariantUtils.isNull(note) and str(note).strip():
-        return False
-    return not QgsVariantUtils.isNull(detail) and str(detail).startswith((
-        'Né comune', 'Nessuna località', 'Comune trovato', 'Località da verificare.',
-        'Cache e archivio', 'Ricerca online Photon', 'Percorso tra ',
-    ))
+        return REVIEW
+    if state in (READY, FAILED):
+        return READY
+    return RETRY if state == REVIEW and feature['gl_dettaglio'] != DISCARDED_DETAIL else REVIEW

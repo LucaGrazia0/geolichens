@@ -194,6 +194,7 @@ class PluginController:
         self._candidate_preview_timer.timeout.connect(self._finish_candidate_preview)
         self._candidate_dialog_busy = False
         self._ecological_choice_running = False
+        self._automatic_point_running = False
         self._candidate_dialog = None
         self._analysis_after_candidate = None
         self.confirm_snap_marker = None
@@ -669,6 +670,12 @@ class PluginController:
         # Phase 15.1: preserve the existing sequence while reading it from
         # the centralized semantic strategy registry.
         _, radii = self.semantic_search_buffer_service.altitude_expansion_radii_for("mountain")
+        if self.current_resolved_locality is not None:
+            plan = self.current_resolved_locality.search_geometry.metadata.get("adaptive_buffer_plan") or {}
+            initial_radius = plan.get("selected_radius_m") or 0
+            radii = tuple(radius for radius in radii if radius > initial_radius)
+        if not radii:
+            return boundary
         expanded = boundary
         for radius in radii:
             try:
@@ -1029,6 +1036,10 @@ class PluginController:
             self._warn('Scegli un GeoPackage creato con «Prepara tabella campioni».')
             return
         if current is not None and not sip.isdeleted(current):
+            if current.layer_id == layer.id():
+                current.show()
+                current.raise_()
+                return
             current.deleteLater()
         self._batch_dialog = SpecimenBatchDialog(self, layer, self.iface.mainWindow())
         self._batch_dialog.show()
@@ -1038,10 +1049,24 @@ class PluginController:
         self._show_confirmed_visuals(point, values.get('incertezza_gbif_m'))
         self._zoom_to_geometry(self.search_extent)
 
-    def _batch_cancel_download(self):
+    def _show_manual_tools_for_batch(self):
+        self.dock.manualGeometrySection.setExpanded(True)
+        self.dock.set_status('Disegna l’area del campione sulla mappa. La sequenza calcolerà il punto più probabile.')
+
+    def _continue_batch_from_manual_geometry(self, feature):
+        batch = self._batch_dialog
+        if batch is None or sip.isdeleted(batch) or not batch.manual_requested:
+            return False
+        return batch.continue_with_manual_area(self._valid_input_or_active_layer(), feature)
+
+    def _batch_can_stop(self):
         dialog = self._batch_dialog
-        if self._batch_dialog_active and dialog is not None and not sip.isdeleted(dialog):
-            dialog._stop()
+        return (dialog is not None and not sip.isdeleted(dialog)
+                and (self._batch_dialog_active or dialog.manual_requested))
+
+    def _batch_cancel_download(self):
+        if self._batch_can_stop():
+            self._batch_dialog._stop()
 
     def _batch_checkpoint(self):
         QApplication.processEvents()
@@ -1050,16 +1075,19 @@ class PluginController:
                 or self.dock is None or sip.isdeleted(self.dock)):
             raise InterruptedError('Analisi in sequenza interrotta.')
 
-    def _run_specimen_batch_record(self, layer, feature_id):
+    def _run_specimen_batch_record(self, layer, feature_id, *, manual_area=False):
         from ..services.specimen_batch_service import locality_preflight
-        from ..services.specimen_table_service import DONE, FAILED, REVIEW, stored_input_fields
+        from ..services.specimen_table_service import DONE, FAILED, MANUAL_REVIEW_DETAIL, REVIEW, stored_input_fields
         mapping = stored_input_fields(layer)
         feature = layer.getFeature(feature_id)
-        preflight = locality_preflight(self._get_attr(feature, mapping['locality']),
-                                       self._get_attr(feature, mapping['municipality']),
-                                       self._get_attr(feature, 'Area cartellino'))
-        if preflight:
-            return {'gl_stato': REVIEW, 'gl_dettaglio': preflight}
+        manual_pending = (not manual_area and feature['gl_dettaglio'] == MANUAL_REVIEW_DETAIL
+                          and self._batch_dialog.review_localities.isChecked())
+        if not manual_area and not manual_pending:
+            preflight = locality_preflight(self._get_attr(feature, mapping['locality']),
+                                           self._get_attr(feature, mapping['municipality']),
+                                           self._get_attr(feature, 'Area cartellino'))
+            if preflight:
+                return {'gl_stato': REVIEW, 'gl_dettaglio': preflight}
         self._batch_dialog_active = True
         self._batch_message = ''
         dock = self.dock
@@ -1071,15 +1099,22 @@ class PluginController:
                                urlsplit(geocoder.client.DEFAULT_ENDPOINT).hostname)
         try:
             self._batch_checkpoint()
-            self._requested_input_layer_id = layer.id()
-            self._explicit_record_choice = True
-            layer.selectByIds([feature_id])
-            self._valid_input_or_active_layer()
-            self.mapping = InputMappingModel(**mapping)
-            if not self.analyze_selected_record():
-                self._batch_checkpoint()
-                detail = self._batch_message or dock.lblOperationalStatus.text()
-                return {'gl_stato': REVIEW if self.current_geocoding_result is None else FAILED, 'gl_dettaglio': detail}
+            if manual_area:
+                if self._analysis_record_key != (layer.id(), feature_id) or not self._matches_analysis_record():
+                    raise InterruptedError('La riga selezionata è cambiata.')
+            else:
+                self._requested_input_layer_id = layer.id()
+                self._explicit_record_choice = True
+                layer.selectByIds([feature_id])
+                self._valid_input_or_active_layer()
+                self.mapping = InputMappingModel(**mapping)
+                if manual_pending:
+                    self._batch_dialog.request_manual()
+                    return {'gl_stato': REVIEW, 'gl_dettaglio': MANUAL_REVIEW_DETAIL}
+                if not self.analyze_selected_record():
+                    self._batch_checkpoint()
+                    detail = self._batch_message or dock.lblOperationalStatus.text()
+                    return {'gl_stato': REVIEW if self.current_geocoding_result is None else FAILED, 'gl_dettaglio': detail}
             self._batch_checkpoint()
             result = self.find_habitat_suitability_point()
             self._batch_checkpoint()
@@ -1091,9 +1126,14 @@ class PluginController:
             candidates = result.get('display_features') or result['features']
             selected = next(row for row in candidates if row.get('rank') == 1 and row.get('point') is not None)
             values, uncertainty = self._candidate_confirmation_data(
-                layer, selected, candidates, 'batch_automatic_rank_1')
-            return {'gl_stato': DONE, 'gl_dettaglio': str(result.get('osm_trails_notice') or ''),
-                    'gl_localita_esito': self.current_geocoding_result.place_name or '',
+                layer, selected, candidates, 'batch_manual_area_rank_1' if manual_area else 'batch_automatic_rank_1')
+            self._batch_checkpoint()
+            notice = result.get('osm_trails_notice') or ''
+            if manual_area:
+                notice = f'Punto più probabile calcolato nell’area manuale. {notice}'.strip()
+            return {'gl_stato': DONE, 'gl_dettaglio': str(notice),
+                    'gl_localita_esito': self.current_locality_text if manual_area else
+                                        (self.current_geocoding_result.place_name or ''),
                     'gl_gss': float(selected['score']), 'longitude': selected['point'].x(),
                     'latitude': selected['point'].y(), 'quota_dem': values['dem'],
                     'incertezza_gbif_m': uncertainty.get('coordinate_uncertainty_m'),
@@ -1955,7 +1995,8 @@ class PluginController:
         feedback = QgsFeedback()
         self._online_area_feedback = feedback
         message = 'Download sentieri per il buffer…' if buffer else 'Download sentieri nell’area di interesse…'
-        dialog = QProgressDialog(message, 'Annulla', 0, 0, self.iface.mainWindow())
+        cancel_label = 'Stop sequenza' if self._batch_can_stop() else 'Annulla'
+        dialog = QProgressDialog(message, cancel_label, 0, 0, self.iface.mainWindow())
         dialog.setWindowTitle('GeoLichen — Sentieri Dresel')
         dialog.setWindowModality(Qt.WindowModality.WindowModal)
         dialog.setMinimumDuration(0)
@@ -1969,7 +2010,7 @@ class PluginController:
         finally:
             self._online_area_feedback = None
             if not sip.isdeleted(dialog):
-                dialog.close()
+                dialog.hide()
                 dialog.deleteLater()
 
     def _download_area_geology(self, area):
@@ -2263,7 +2304,8 @@ class PluginController:
             raise InterruptedError('Un’acquisizione online è già in corso.')
         self._fitoclimate_download_busy = True
         self._fitoclimate_download_cancelled = False
-        progress = QProgressDialog('Preparazione carta fitoclimatica…', 'Annulla', 0, 100, self.iface.mainWindow())
+        cancel_label = 'Stop sequenza' if self._batch_can_stop() else 'Annulla'
+        progress = QProgressDialog('Preparazione carta fitoclimatica…', cancel_label, 0, 100, self.iface.mainWindow())
         progress.setWindowTitle('GeoLichen — Carta fitoclimatica')
         progress.canceled.connect(self._batch_cancel_download)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -2275,7 +2317,7 @@ class PluginController:
                      'btnDownloadFitoclimateArea', 'cmbFitoclimateMode', 'btnClearDownloadCache'):
             widget = getattr(self.dock, name, None)
             if widget is not None:
-                states.append((widget, widget.isEnabled()))
+                states.append((widget, not widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled)))
                 widget.setEnabled(False)
         measure = (self.performance_service.measure if self.performance_service is not None
                    else lambda name: nullcontext({}))
@@ -2294,7 +2336,7 @@ class PluginController:
         finally:
             self._fitoclimate_download_busy = False
             if not sip.isdeleted(progress):
-                progress.close()
+                progress.hide()
                 progress.deleteLater()
             for widget, enabled in states:
                 if not sip.isdeleted(widget):
@@ -2539,7 +2581,8 @@ class PluginController:
             raise InterruptedError('Un’acquisizione online è già in corso.')
         self._dem_download_busy = True
         self._dem_download_cancelled = False
-        progress = QProgressDialog('Preparazione DEM TINItaly…', 'Annulla', 0, 100, self.iface.mainWindow())
+        cancel_label = 'Stop sequenza' if self._batch_can_stop() else 'Annulla'
+        progress = QProgressDialog('Preparazione DEM TINItaly…', cancel_label, 0, 100, self.iface.mainWindow())
         progress.setWindowTitle('GeoLichen — DEM TINItaly')
         progress.canceled.connect(self._batch_cancel_download)
         progress.setWindowModality(Qt.WindowModality.WindowModal)
@@ -2551,7 +2594,7 @@ class PluginController:
                      'btnDownloadFitoclimateArea', 'cmbFitoclimateMode', 'btnClearDownloadCache'):
             widget = getattr(self.dock, name, None)
             if widget is not None:
-                states.append((widget, widget.isEnabled()))
+                states.append((widget, not widget.testAttribute(Qt.WidgetAttribute.WA_ForceDisabled)))
                 widget.setEnabled(False)
         measure = (self.performance_service.measure if self.performance_service is not None
                    else lambda name: nullcontext({}))
@@ -2573,7 +2616,7 @@ class PluginController:
         finally:
             self._dem_download_busy = False
             if not sip.isdeleted(progress):
-                progress.close()
+                progress.hide()
                 progress.deleteLater()
             for widget, enabled in states:
                 if not sip.isdeleted(widget):
@@ -3219,20 +3262,27 @@ class PluginController:
         # così il comportamento operativo resta identico alla 5.5a.
         self._create_locality_context(municipality, locality)
 
-        locality_parse_result = self.locality_parser_service.parse(
-            locality_context=self.current_locality_context,
-        )
         from ..core.locality_names import locality_kind, normalize_name
+        from ..core.south_tyrol_toponyms import localize_south_tyrol, provincial_candidates
         from ..models.locality_parse_result_model import LocalityReference
         from ..services.herbarium_transcription_service import (
             PROFILE as HERBARIUM_PROFILE, administrative_context, route_references, search_references,
         )
         area = self._get_attr(feature, 'Area cartellino') or ''
-        if self._get_attr(feature, 'gl_profilo_import') == HERBARIUM_PROFILE:
+        herbarium_row = self._get_attr(feature, 'gl_profilo_import') == HERBARIUM_PROFILE
+        localized, bilingual_names, matches = localize_south_tyrol(locality or '', area) if herbarium_row else (
+            locality or '', (), (),
+        )
+        locality_parse_result = self.locality_parser_service.parse(
+            locality_text=localized or None, locality_context=self.current_locality_context)
+        if herbarium_row:
+            if bilingual_names and not area:
+                area = 'Alto Adige'
             province, region = administrative_context(locality or '', area)
             locality_parse_result.administrative_hint = province or region
+            locality_parse_result.catalogue_candidates = provincial_candidates(matches)
             existing = {reference.normalized_name for reference in locality_parse_result.references}
-            route = route_references(locality or '')
+            route = route_references(localized)
             if route:
                 # The endpoints are search references. Keep the whole route
                 # for the operator and avoid geocoding it as a place name.
@@ -3240,12 +3290,14 @@ class PluginController:
                     reference for reference in locality_parse_result.references
                     if reference.relation != 'between' and reference.ref_type != 'trail'
                 ]
-            for hint in search_references(locality or ''):
+            hints = search_references(localized)
+            for hint in dict.fromkeys(hints if route else (*bilingual_names, *hints)):
                 normalized = normalize_name(hint)
                 if route or normalized not in existing:
                     locality_parse_result.references.append(
                         LocalityReference(locality_kind(hint), hint, normalized,
-                                          'between' if route else 'reference', 0.98 if route else 0.97))
+                                          'between' if route else 'reference',
+                                          0.99 if hint in bilingual_names else 0.98 if route else 0.97))
                     existing.add(normalized)
         self.current_locality_parse_result = locality_parse_result
         self.current_locality_text = locality or ""
@@ -3266,19 +3318,23 @@ class PluginController:
         # Even an empty/failed lookup can be refined by editing the name.
         if self._batch_dialog_active:
             from ..services.specimen_batch_service import choose_locality
+            from ..services.specimen_table_service import MANUAL_REVIEW_DETAIL
             self._batch_checkpoint()
             proposals = result
-            result, reason = choose_locality(proposals, locality, municipality, area,
+            result, reason = choose_locality(proposals, localized, municipality, area,
                                              cache_only=self.geocoding_service.cache_only)
-            if (result is None and self._batch_dialog.review_localities.isChecked()
-                    and not route_references(locality or '')):
-                hints = search_references(locality or '')
+            if result is None and self._batch_dialog.review_localities.isChecked():
+                hints = bilingual_names or search_references(localized)
                 result = self._select_geocoding_candidate_if_needed(
                     proposals, allow_interactive_search=True,
-                    query_hint=hints[0] if hints else '')
-                self._batch_checkpoint()
+                    query_hint=hints[0] if hints else '',
+                    allow_buffer=not route_references(localized))
+                if result is not None:
+                    self._batch_checkpoint()
             if result is None:
-                self._batch_message = reason
+                self._batch_message = MANUAL_REVIEW_DETAIL if self._batch_dialog.manual_requested else reason
+        elif bilingual_names:
+            result = self._select_geocoding_candidate_if_needed(result, query_hint=bilingual_names[0])
         else:
             result = self._select_geocoding_candidate_if_needed(result)
         if result is None:
@@ -4502,6 +4558,9 @@ class PluginController:
 
     def _write_confirmed_points_to_features(self, layer, features, vals, point_wgs84=None):
         """Write the source rows as one undoable edit, then mirror confirmed points."""
+        from ..services.specimen_batch_service import is_work_table
+        from ..services.specimen_table_service import DONE, MANUAL_REVIEW_DETAIL
+
         if layer is None or not features or any(feature is None or not feature.isValid() for feature in features):
             raise ValueError('Layer o righe non disponibili.')
         entries = [(vals.get(key), vals.get(value)) for key, value in (
@@ -4538,12 +4597,21 @@ class PluginController:
             raise ValueError('La tabella non è modificabile. Esportala in GeoPackage e usa la copia modificabile.')
         layer.beginEditCommand('GeoLichen: conferma punti')
         try:
+            batch_coordinates = (
+                vals.get('x_field') == 'longitude' and vals.get('y_field') == 'latitude'
+                and changes.get(layer.fields().indexOf('longitude')) is not None
+                and changes.get(layer.fields().indexOf('latitude')) is not None and is_work_table(layer)
+            )
             for feature in features:
                 if geometry is not None and not layer.changeGeometry(feature.id(), QgsGeometry(geometry)):
                     raise ValueError(f'Impossibile aggiornare la geometria della riga {feature.id()}.')
                 for index, value in changes.items():
                     if not layer.changeAttributeValue(feature.id(), index, value):
                         raise ValueError(f'Impossibile aggiornare la riga {feature.id()}.')
+                if batch_coordinates and feature['gl_dettaglio'] == MANUAL_REVIEW_DETAIL:
+                    for field_name, value in (('gl_stato', DONE), ('gl_dettaglio', 'Punto confermato manualmente.')):
+                        if not layer.changeAttributeValue(feature.id(), layer.fields().indexOf(field_name), value):
+                            raise ValueError(f'Impossibile aggiornare lo stato della riga {feature.id()}.')
             layer.endEditCommand()
             if started and not layer.commitChanges():
                 raise ValueError('Salvataggio fallito: ' + '; '.join(layer.commitErrors()))
@@ -4564,6 +4632,11 @@ class PluginController:
         self.dock.set_status('Punto confermato e aggiunto al layer GeoLichen – Punti confermati.'
                              + (' Salva le modifiche della tabella per renderle permanenti.'
                                 if layer.isEditable() else ''))
+        batch = self._batch_dialog
+        if batch_coordinates and batch is not None and not sip.isdeleted(batch):
+            for feature in features:
+                if feature['gl_dettaglio'] == MANUAL_REVIEW_DETAIL:
+                    batch.manual_point_saved(layer, feature)
 
     def _estimate_current_boundary_radius_m(self):
         """Stima il raggio del boundary corrente. Fallback: Buffer manuale."""
@@ -5021,6 +5094,8 @@ class PluginController:
         # viene passata alla normale pipeline dei candidati.
         if self._analyze_manual_boundary(feature, boundary, offset_m) is False:
             return
+        if self._continue_batch_from_manual_geometry(feature):
+            return
 
         # A differenza del vecchio prototipo, la linea manuale entra subito
         # nell'analisi: non richiede un secondo click su
@@ -5241,7 +5316,8 @@ class PluginController:
             self.dock.set_status(
                 f'Buffer manuale creato ({radius_m:g} m). Avvio dell’analisi ecologica…'
             )
-            self._analyze_manual_boundary(feature, boundary, radius_m)
+            if self._analyze_manual_boundary(feature, boundary, radius_m):
+                self._continue_batch_from_manual_geometry(feature)
 
         except Exception as exc:
             self._cleanup_manual_point_capture()
@@ -5847,6 +5923,10 @@ class PluginController:
             else:
                 extent_text = f'Raggio di riferimento: {radius:g} m'
             summary = f'Area buffer: {area_text} • {extent_text}\nPasso griglia: {step:g} m (base)'
+            if self.search_geometry_mode == 'automatic' and self.current_resolved_locality is not None:
+                plan = self.current_resolved_locality.search_geometry.metadata.get('adaptive_buffer_plan') or {}
+                if 'point_radius_capped' in plan.get('reasons', ()):
+                    summary += '\nLimite del raggio automatico raggiunto. Controlla la copertura sulla mappa.'
         self.dock.lblBufferGridInfo.setText(summary)
         self._update_osm_coverage()
         return step
@@ -6076,6 +6156,7 @@ class PluginController:
             center_source=center_source,
             locality_context=self.current_locality_context,
             resolved_locality=self.current_resolved_locality,
+            checkpoint=self._batch_checkpoint if self._batch_dialog_active else None,
         )
         uncertainty_m = float(uncertainty.get('coordinate_uncertainty_m') or
                               uncertainty.get('uncertainty_m') or 0.0)
@@ -6484,13 +6565,9 @@ class PluginController:
             'italic_profile': italic_profile or {},
         }
 
-    def _select_geocoding_candidate_if_needed(self, result, *, allow_interactive_search=False, query_hint=''):
-        """Mostra il selettore candidati e gestisce Cancel correttamente.
-
-        GeoLichen 2.6:
-        se l'utente preme Cancel, l'analisi si interrompe e NON viene
-        costruito nessun buffer con candidati di fallback.
-        """
+    def _select_geocoding_candidate_if_needed(self, result, *, allow_interactive_search=False, query_hint='',
+                                              allow_buffer=True):
+        """Choose a candidate and stop the batch if its locality dialog is cancelled."""
         if result is None:
             return result
 
@@ -6519,11 +6596,19 @@ class PluginController:
                 area_search_callback=(lambda query, previous: self.geocoding_service.search_in_area(
                     query, getattr(self.current_locality_context, 'municipality', ''), initial_map_bbox))
                     if initial_map_bbox else None,
-                search_callback=search_more)
+                search_callback=search_more,
+                batch_review=allow_interactive_search, allow_buffer=allow_buffer)
             messages = [value for value in (result.error, getattr(result, 'warning', None)) if value]
             if messages:
                 dlg.search_status.setText(' '.join(messages))
             accepted = dlg.exec()
+            if allow_interactive_search:
+                batch = self._batch_dialog
+                if batch is not None and not sip.isdeleted(batch):
+                    if accepted == CandidateSelectorDialog.MANUAL_BATCH_RECORD:
+                        batch.request_manual()
+                    elif accepted == QDialog.DialogCode.Rejected:
+                        batch._stop()
             if accepted != QDialog.DialogCode.Accepted:
                 return None
 

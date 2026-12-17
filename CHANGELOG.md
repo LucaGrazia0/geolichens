@@ -1,3 +1,40 @@
+# 15.6.79
+
+- I buffer automatici usano raggi e limiti documentati per ogni tipo di località. Per le aree estese, il rettangolo del geocoder può ampliare il cerchio sul punto scelto. L’analisi registra il raggio usato e segnala quando raggiunge il limite iniziale.
+
+# 15.6.78
+
+- Quando la coda è vuota, GeoLichen indica se si possono riprovare ricerche precedenti o scegliere una riga anteriore.
+- La sequenza conta tutte le righe dell’intervallo scelto e indica quali elaborerà e quali richiedono una verifica manuale. L’opzione di ripetizione include anche i campioni senza esito o senza candidati ecologici.
+- Dopo una pausa, la modalità «Solo le righe selezionate» riprende dalla selezione iniziale.
+
+# 15.6.77
+
+- L’analisi in sequenza parte dalla riga selezionata e procede nell’ordine dei campioni. Puoi scegliere anche le sole righe selezionate o tutta la tabella.
+- **Stop sequenza** è disponibile anche durante il passaggio al manuale e interrompe il calcolo dell’incertezza del campione corrente.
+
+# 15.6.76
+
+- Dopo **Passa al manuale**, la sequenza calcola il rank 1 nell’area disegnata e prosegue al salvataggio. La conferma manuale di un punto salvato consente di riprendere la stessa sequenza.
+
+# 15.6.75
+
+- I cartellini dell’Alto Adige mostrano i nomi italiani quando è disponibile una corrispondenza nel repertorio provinciale o una variante documentata. I riferimenti si possono cercare anche nei GeoPackage già preparati.
+- Il repertorio provinciale fornisce riferimenti cartografici utilizzabili senza rete. Le descrizioni relative, come «a est di Melago», richiedono la verifica della località prima di scrivere un punto.
+
+# 15.6.74
+
+- La chiusura delle finestre di download al termine dell’acquisizione lascia proseguire la sequenza e ripristina i comandi del pannello.
+- **Passa al manuale** mette in pausa la sequenza e apre gli strumenti di punto e linea per il campione selezionato.
+
+# 15.6.73
+
+- Nella verifica delle località, **Annulla sequenza** ferma la coda sul campione corrente. **Salta campione** lascia la riga da verificare e passa alla successiva.
+
+# 15.6.72
+
+- Il comando **Punto più probabile · Analisi in sequenza** si apre anche prima della prima analisi singola.
+
 # 15.6.71
 
 - **Punto più probabile · Analisi in sequenza** è disponibile nella sezione Analisi ecologica. Può elaborare le righe selezionate, riprovare le località già esaminate e mostrare il punto e l’incertezza per cinque secondi prima di salvare il risultato.
