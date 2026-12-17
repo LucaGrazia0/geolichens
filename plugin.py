@@ -31,7 +31,8 @@ class GeoLichenPlugin:
         if self._session_state is None:
             for dock in window.findChildren(QDockWidget):
                 if (dock.windowTitle() == 'GeoLichen'
-                        and (hasattr(dock, 'txtApiKey') or hasattr(dock, 'txtGeocoderUrl'))):
+                        and any(hasattr(dock, name) for name in
+                                ('txtApiKey', 'txtGeocoderUrl', 'cmbSearchBoundaryLayer'))):
                     self._session_state = MainDock.capture_session_state(dock)
                     break
 
@@ -136,6 +137,7 @@ class GeoLichenPlugin:
                 self._session_state = getattr(self.iface.mainWindow(), '_geolichen_session_state', None)
             if self._session_state is not None:
                 self.dock.restore_session_state(self._session_state)
+                self.controller.restore_environment_session_state(self._session_state)
                 self._session_state = None
                 if hasattr(self.iface.mainWindow(), '_geolichen_session_state'):
                     del self.iface.mainWindow()._geolichen_session_state

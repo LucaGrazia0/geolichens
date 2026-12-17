@@ -1,7 +1,38 @@
 # GeoLichen
 
-Per iniziare: [guida rapida illustrata in italiano](docs/GUIDA_RAPIDA.md),
-con istruzioni e schermate aggiornate alla versione 15.6.37.
+**15.6.50:** prepara una volta sentieri Dresel e carta fitoclimatica per l’**area di interesse comune**. GeoLichen carica dal disco le tessere ufficiali TINItaly quando crei il buffer e scarica quelle mancanti. [Flusso dei dati online](docs/AREA_INTERESSE.md).
+
+**15.6.44:** box unico per fasce vegetazionali locali e carta fitoclimatica online. Nuovo pulsante **Svuota cache…** con anteprima, esclusione dei file in uso/manuali e inclusione facoltativa dei DEM e delle carte automatici. [Pulizia della cache](docs/CACHE.md).
+
+**15.6.43:** carta fitoclimatica MASE, campo `d_macrocl1`, con acquisizione automatica per buffer o manuale per un’area da conservare. Archivio persistente, contesto nella preview e nella griglia; nessuna conversione automatica in fasce altitudinali. [Istruzioni](docs/FITOCLIMATICA.md).
+
+**15.6.42:** acquisizione/verifica DEM anche alla creazione o ridefinizione dei buffer manuali e dei corridoi; area conservata in caso di annullamento, senza rilanciare il download automaticamente.
+
+Verifica delle carte ambientali PCN: [campi litologici, pH e limiti dei servizi](docs/CARTE_PCN_CAMPI.md).
+
+**15.6.41:** licenza MIT per il codice originale di GeoLichen, con copyright © 2026 Luca Grazia.
+
+**Codice GeoLichen: Copyright © 2026 Luca Grazia — MIT.** Dati e risorse esterne conservano le proprie licenze e attribuzioni. [Licenza](LICENSE).
+
+**15.6.40:** i DEM TINItaly restano disponibili per i calcoli senza mostrare il rettangolo raster sulla mappa, già dal caricamento.
+
+**15.6.39:** sentieri tramite Dresel Overpass, regione esplicita e attribuzione OSM/ODbL; riquadro TINItaly nascosto dopo la conferma, con DEM conservato. [Servizio e licenze](docs/DRESEL_OSM.md).
+
+**15.6.38:** DEM TINItaly numerico a 10 m: acquisizione automatica per buffer (+10% delle dimensioni), archivio persistente e selezione manuale di un’area da conservare. I DEM locali mantengono la priorità. L’indirizzo Photon è nelle impostazioni avanzate. [Istruzioni DEM](docs/TINITALY_DEM.md).
+
+**15.6.37:** dizionario dei campi ambientali in italiano e inglese, verifica del
+tipo e di un campione limitato di valori, proposte da confermare nei casi ambigui
+e associazioni salvate nel progetto. Le scelte manuali hanno priorità. Il rank 1
+è evidenziato con una stella dorata più grande, bordo scuro e alone chiaro.
+
+**15.6.36:** avviso sui tempi di download nel box Accessibilità quando i sentieri
+OSM sono attivi. Scompare disattivando l’opzione; il comportamento di rete e
+il riconoscimento dei campi restano invariati.
+
+**15.6.35:** pause progressive condivise dopo errori Overpass e recupero di
+archivi che coprono interamente il buffer, con verifica della provenienza,
+età originale e ritaglio corrente. Vedi il
+[manuale aggiornato](docs/MANUALE_UTENTE.md#25-sentieri-archivi-con-copertura-e-pause-progressive).
 
 **15.6.34:** scansione offline Bandit/detect-secrets prima della distribuzione,
 controllo degli URL e redirect dello strumento opzionale per l’indice ITALIC,
@@ -54,7 +85,7 @@ using ecological and environmental information, and supports expert review,
 manual refinement, uncertainty estimates and provenance reporting.
 
 Il [manuale utente in italiano](docs/MANUALE_UTENTE.md) descrive installazione,
-configurazione, analisi, interpretazione dei risultati e salvataggio per la 15.6.34.
+configurazione, analisi, interpretazione dei risultati e salvataggio per la 15.6.37.
 Per la nuova ricerca OSM senza API key, leggi anche [migrazione 15.6.20](docs/OSM_MIGRATION_15_6_20.md).
 Per i buffer circolari delle località e l'attesa del download sentieri, vedi
 [aggiornamento 15.6.25](docs/CIRCULAR_BUFFERS_15_6_25.md).
@@ -63,7 +94,7 @@ approfondita, nomi abbreviati, confini comunali facoltativi e un archivio delle
 località confermate disponibile anche senza rete.
 
 The interface is in Italian. Locality interpretation and ITALIC profiles target
-Italy; the default search area is Lombardy. Optional local dictionaries and taxon
+Italy; the default search area is Lombardy. Additional ecological/locality dictionaries and taxon
 indexes are not bundled. Other regions are selectable, but performance outside the intended
 geographical and linguistic scope has not been established.
 
@@ -87,9 +118,10 @@ as published occurrence coordinates.
   and terrain analyses. These are supplied by the user, with suitable coverage,
   coordinate reference systems and attributes; they are not included.
 
-The release remains experimental. Automated suites passed in real Linux QGIS
-3.40.15 / Qt 5 and QGIS 4.2.3 / Qt 6 runtimes, with local macOS/QGIS 3.44.9
-verification. Windows and complete interactive QGIS 4 acceptance remain pending.
+The release remains experimental. The preceding 15.6.34 passed automated suites
+in real Linux QGIS 3.40.15 / Qt 5 and QGIS 4.2.3 / Qt 6 runtimes. Run the jobs
+again for 15.6.37 after publishing its sources; local macOS/QGIS 3.44.9 checks
+are recorded separately. Windows and complete interactive QGIS 4 acceptance remain pending.
 Metadata is restricted to 3.40–4.2; older and future minor versions are not
 claimed by this release. This does not establish scientific accuracy or public
 service availability. See [compatibility](docs/QGIS4_COMPATIBILITY.md),
@@ -251,11 +283,11 @@ repository. Publish release artifacts separately; see
 
 ## License and attribution
 
-The source-code release license is **GNU GPL version 2 or later**;
+The original GeoLichen source-code release license is **MIT**, copyright 2026 Luca Grazia;
 the full text is in [LICENSE](LICENSE). Datasets, regional dictionaries, taxon
 indexes, cached responses and user snapshots are excluded from both the public
 repository and release ZIP. The plugin uses built-in rules and live services
 when optional local dictionaries are absent; region-specific aliases, dictionary
-classifications and the local taxon index are then unavailable. The GPL declaration
-does not relicense third-party data. See [THIRD_PARTY.md](THIRD_PARTY.md) for
+classifications and the local taxon index are then unavailable. The MIT declaration
+does not relicense third-party code or data. QGIS/PyQt and the other runtime dependencies retain their own licenses; distribution of a combined work must respect their applicable GPL and other requirements. See [THIRD_PARTY.md](THIRD_PARTY.md) for
 dependencies and external services.

@@ -36,6 +36,9 @@ class EnvironmentalEvidenceService:
         if woody:
             for key in ("substrate", "lithology", "ph"):
                 result[key] = self._item(reason="Dato del terreno non applicabile al supporto legnoso", applicable=False)
+        elif group == "other":
+            for key in ("substrate", "lithology", "ph"):
+                result[key] = self._item(reason="Il supporto osservato non è rappresentato dai layer del terreno", applicable=False)
         else:
             # A forest polygon describes cover, not the ground substrate.
             ground = {"roccia", "suolo", "muschio", "rock", "soil", "moss"}
@@ -47,14 +50,23 @@ class EnvironmentalEvidenceService:
                     f"Substrato GIS {observed}; atteso {expected}; confronto morbido",
                     "candidate_substrate", quality=0.75,
                 )
+            elif observed not in ground:
+                result["substrate"] = self._item(reason="Substrato del punto non rilevato nei layer ambientali")
+            else:
+                result["substrate"] = self._item(reason="Substrato GIS disponibile; riferimento ecologico non determinato")
             rock = self._text(env.get("rock_type"))
             wanted_rock = self._text(constraints.get("rock_type"))
-            if rock in {"siliceo", "calcareo", "misto"} and wanted_rock in {"siliceo", "calcareo", "misto"}:
+            groups = {"siliceo", "calcareo", "misto"}
+            if rock in groups and wanted_rock in groups:
                 compatible = rock == wanted_rock or "misto" in (rock, wanted_rock)
                 score = 50.0 if "misto" in (rock, wanted_rock) else 100.0 if compatible else 30.0
                 result["lithology"] = self._item(
                     score, f"Litologia GIS {rock}; attesa {wanted_rock}", "candidate_lithology", quality=0.75,
                 )
+            elif rock in groups:
+                result["lithology"] = self._item(reason=f"Litologia GIS {rock}. Riferimento ecologico non determinato.")
+            elif rock or self._text(env.get("rock_raw")):
+                result["lithology"] = self._item(reason="Descrizione del poligono disponibile, classe litologica non riconosciuta.")
             result["ph"] = self._ph(env, group, result["lithology"])
 
         result["habitat"] = self._habitat(env, constraints)
@@ -100,15 +112,21 @@ class EnvironmentalEvidenceService:
         assessments = []
         # Forest presence is a cover proxy. Distance alone cannot prove openness.
         forest = bool(env.get("observed_tree") or env.get("tree_type") or env.get("forest_category"))
-        forest = forest or to_float(env.get("forest_dist_m")) == 0.0
+        distance = to_float(env.get("forest_dist_m"))
+        forest = forest or distance == 0.0
         wants_forest = bool(terms & {"bosco", "forestale", "forest", "woodland"})
         wants_open = bool(terms & {"aperto", "open", "prateria", "grassland"})
-        woody = constraints.get("substrate_group") in ("epiphyte", "lignicolous")
+        group = constraints.get("substrate_group") or env.get("substrate_group") or "unknown"
+        woody = group in ("epiphyte", "lignicolous")
         # The same forest polygon already supplies the woody-support proxy.
         # It must not cast a second vote through habitat for woody groups.
         if forest and not woody and (wants_forest or wants_open):
             score = 50.0 if wants_forest and wants_open else 100.0 if wants_forest else 30.0
             assessments.append((score, 0.5, "Copertura arborea GIS; proxy di habitat forestale/aperto"))
+        elif (group == "unknown" and env.get("forest_distance_source") == "italic_mixed_substrates"
+              and distance is not None and distance <= 250.0):
+            assessments.append((self._forest_proximity_score(distance), 0.35,
+                                "Vicinanza al bosco per un possibile supporto legnoso indicato da ITALIC"))
         humidity = self._text(env.get("humidity"))
         wants_wet = bool(terms & {"umido", "wet", "humid"})
         wants_dry = bool(terms & {"secco", "xerico", "dry", "xeric"})
@@ -128,6 +146,10 @@ class EnvironmentalEvidenceService:
         return evidence
 
     def _tree(self, env, group):
+        deadwood = group == "lignicolous" and env.get("wood_condition") == "deadwood"
+        if deadwood and env.get("deadwood_source"):
+            return self._item(95.0, "Candidato nel rilievo di presenza di legno morto",
+                              str(env["deadwood_source"]), quality=1.0)
         observed = self._text(env.get("observed_tree"))
         expected = self._text(env.get("expected_tree"))
         forest = bool(observed or env.get("forest_category") or env.get("tree_type"))
@@ -144,6 +166,8 @@ class EnvironmentalEvidenceService:
             return self._item(30.0, "Forofita osservata diversa da quella attesa; incompatibilità morbida",
                               "candidate_phorophyte")
         if not forest and distance is None:
+            if deadwood:
+                return self._item(reason="Legno morto atteso dal cartellino o dal profilo, presenza GIS non documentata")
             return self._item(reason="Nessuna osservazione arborea; la preferenza della specie non è un'osservazione")
         if group == "lignicolous":
             if not forest and distance > 250.0:
@@ -155,7 +179,11 @@ class EnvironmentalEvidenceService:
             return self._item(score, "Presenza arborea osservata; forofita specifica non confermata",
                               "candidate_tree_cover", quality=0.75)
         if distance <= 250.0:
-            score = 70.0 - max(0.0, distance) * 20.0 / 250.0
+            score = self._forest_proximity_score(distance)
             return self._item(score, "Prossimità al bosco; supporto nel punto non verificato",
                               "forest_context", quality=0.5)
         return self._item(reason="Assenza di bosco mappato non esclude alberi isolati", source="forest_context")
+
+    @staticmethod
+    def _forest_proximity_score(distance):
+        return 70.0 - max(0.0, distance) * 20.0 / 250.0

@@ -1,3 +1,27 @@
+# Release verification — 3 December 2026
+
+## GeoLichen 15.6.45: shared AOI and Dresel cancellation diagnosis
+
+- On this machine, tiny Dresel POST and GET requests each exceeded a 35-second independent urllib deadline. The existing QGIS client also reached its explicit 35-second watchdog; its global network timeout was 60000 ms and was not changed. Direct status and empty-query requests each exceeded a separate 10-second bound. No claim is made of worldwide outage, confirmed quota exhaustion or restored live trail availability.
+- A local delayed HTTP server verified that external user cancellation remains responsive: approximately 0.06 s, separately labelled from network/QGIS cancellation. Real public queries were not retried repeatedly.
+- Offline AOI fixtures prepare all three sources, bind the expected fields, use memory vectors and an independent temporary raster, then run ecology with every network client forbidden. Additional checks cover partial source failure, outside/stale session rejection, plugin reload lifetime and project cleanup. Final reports and source hashes are in dist/.
+
+
+## GeoLichen 15.6.44: unified environmental controls and cache cleanup
+
+- Unified local vegetation and online fitoclimatic controls without changing source identifiers, project bindings or ecological scoring.
+- Disposable profile checks cover cache allowlists, protected raster/vector files and metadata, saved manual areas, VRT dependencies, cancellation, changed/new files, invalid paths, symlink rejection and access errors. No real user cache is removed by tests or installation.
+- Cleanup defaults to online responses; automatic datasets require opt-in. Current analysis outputs, localities, ITALIC snapshots/indices and Overpass cooldown state are retained. The final reports and manifest identify the exact tested source.
+
+
+## GeoLichen 15.6.43: official fitoclimatic WFS context
+
+- The lowercase `/ms_ogc/wfs/Carta_fitoclimatica.map` still returned a provider database error. Direct testing of `/ms_ogc/WFS/Carta_fitoclimatica.map` returned a real schema and GML2 polygons, including d_macrocl1 and d_macrocl2. HTTPS redirects to HTTP; the client explicitly uses the documented public HTTP endpoint, without bypassing TLS checks elsewhere.
+- Real QGIS 3.44.9/macOS acquisition for a small test area near 10.40–10.43 E, 46.17–46.20 N returned one polygon and d_macrocl1=crioromediterraneo. A new service instance reused the complete archived data with a downloader that forbids network calls. This is a functional example, not a service uptime guarantee.
+- Offline checks cover WFS hit-count completeness, field/schema/CRS rejection, polygon holes, source Latin-1 encoding, DTD/entity/alternate-encoding rejection, redacted provider errors, cancellation, full-coverage cache reuse, manual export, current-source/geometry guards and hidden layer footprints.
+- Fitoclimatic values are candidate context and the fitoclima output attribute. Score/rank equality is tested with and without the layer. No unvalidated conversion into altitude filters is introduced.
+- Final suite/security details and file hashes are recorded in dist/checks-15.6.43.json, dist/security-15.6.43.json and the release manifest. Full Windows/QGIS 4 runtime validation remains pending. Downloads and local QA data are excluded from Git and the plugin ZIP.
+
 # Release verification - 12 November 2026
 
 ## GeoLichen 15.6.30: Photon timeout and cached recovery
@@ -449,3 +473,74 @@ Past verification notes remain historical, not current compatibility claims.
 No ecological scoring/uncertainty implementation or user dataset/cache changed.
 See SECURITY_REVIEW.md and the generated dist/security-15.6.34.json report for
 scope, findings and limitations. These are not QGIS catalogue approval.
+
+
+## 15.6.35 — Overpass backoff and complete archive coverage
+
+20 November 2026. Local QGIS 3.44.9/macOS verification covers 258 regressions
+(3 release safety, 6 security, 23 scoring, 32 analysis, 52 OSM, 35 locality,
+100 interface, 7 diagnostics) and the separate real-QGIS local-network smoke
+suite. Final reports are `dist/checks-15.6.35.json` and
+`dist/security-15.6.35.json`. Linux/QGIS 3.40 and 4.2 CI must be rerun for these
+sources after publication; Windows and complete interactive QGIS 4 remain pending.
+
+New scenarios check progressive 60/120/240/480/900-second endpoint backoff
+across queries, Retry-After seconds and dates, successful reset, refusal stops,
+cache coverage across service instances, exact re-clipping, unchanged original
+age/content, incomplete or unproven coverage, altered metadata/digests, stale
+or disabled archives and legacy exact-cache migration. The smoke server checks
+real Qt/QGIS HTTP 503 and shared backoff, plus full-coverage archive reuse for a
+different buffer with no additional POST. No public API is called by the suites.
+Ecological formulas, grid and uncertainty services are unchanged.
+
+Separate live diagnostics on 19 November reproduced the reported failure with
+the genuine application identity and existing QGIS transport. A small trail
+query returned HTTP 200, two OSM ways, in 38.965 seconds. A normal 1-km buffer
+query received HTTP 502 after 3.454 seconds: the response explicitly stated
+that all query workers were busy and the queue was full. The existing
+private.coffee fallback then reached the 60.028-second network deadline without
+receiving data. This identifies the responses observed at that time; it does
+not establish an IP ban or a global continuous outage. No additional public
+Overpass probe was needed for the 15.6.35 code checks.
+
+Alternative-source inspection found the official REL vector download, with
+HTTP 200 on a headers-only check on 20 November (149,529,171-byte ZIP; no dataset
+was downloaded). The manual documents REL, Geofabrik extracts, dedicated
+Overpass and constraints of vector tiles; no alternative backend is silently
+substituted. Future data preparation must retain source and license details.
+
+
+## 15.6.36 — OSM download-time banner
+
+25 November 2026. The Accessibility box shows a word-wrapped, non-modal notice
+while OSM trail retrieval is enabled. Visibility follows the checkbox and its
+existing session restoration. Existing interface checks exercise expanded forms
+at 420/520/800-pixel dock widths; source mappings, scoring and network behavior
+are unchanged. Final local reports are `dist/checks-15.6.36.json` and
+`dist/security-15.6.36.json`. The QGIS 3.44.9/macOS release preparation runs all
+258 existing regressions and the real-QGIS local-network smoke suite; Linux CI
+for these sources, Windows and complete interactive QGIS 4 remain pending.
+
+
+## 15.6.37 — environmental field inference and rank-1 display
+
+Local preparation passed 279 regressions across nine regression suites and
+the separate real-QGIS local-network smoke suite (ten suites total).
+The new environmental field suite checks Italian/English names and aliases,
+role/type/value agreement, distinct pH methods, numeric IDs, generic fields,
+provider failures, schema-cache invalidation and a 24-row NoGeometry request.
+Interface checks exercise explicit ambiguity confirmation before geocoding,
+selected-method pH evaluation, no numeric pH fabrication from a description,
+manual geology precedence, persistence through a real QGIS project write/read
+and plugin reload, project priority over old dock state, duplicate layer names,
+missing fields and changes to automatic suggestions. Changing environmental
+inputs invalidates candidate outputs tied to the old configuration.
+
+Rank 1 uses a larger gold star, dark outline and light halo with descending
+rank rendering order. This is visual only; ranking, candidate coordinates,
+manual selection and the score/uncertainty formulas are unchanged. Confirmed
+input-field selection can alter evidence and therefore resulting scores.
+
+Final current reports are `dist/checks-15.6.37.json` and
+`dist/security-15.6.37.json`. Local release preparation uses QGIS 3.44.9/macOS;
+Linux CI for these sources, Windows and full interactive QGIS 4 remain pending.

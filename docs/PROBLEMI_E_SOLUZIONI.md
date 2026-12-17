@@ -63,6 +63,8 @@ Il campo quota non deve essere associato all'ID del record o alla quota DEM di u
 
 Controlla che il raster sia selezionato, copra il punto e contenga quote del terreno in metri. Verifica CRS, celle NoData e priorità dei DEM. Un'ortofoto o una mappa a colori non sostituisce un DEM.
 
+Alcune tessere ufficiali TINItaly, come quella di Trieste, sono ritagliate rispetto al quadrante del catalogo. GeoLichen conserva il GeoTIFF intero distribuito da INGV e verifica la copertura effettiva del buffer e del margine necessario per pendenza ed esposizione. Se parte dell’area resta fuori, puoi rivedere il perimetro di ricerca in base alla fonte del record oppure usare un DEM locale che copra l’intera area.
+
 Se nessun raster fornisce un valore valido, la quota resta vuota/NULL. Non convertirla in zero. Anche nel percorso centroide la quota dipende da un campione DEM disponibile.
 
 <a id="overpass"></a>
@@ -71,17 +73,17 @@ Se nessun raster fornisce un valore valido, la quota resta vuota/NULL. Non conve
 
 Questi messaggi indicano un download fallito o un server indisponibile; non dimostrano che nell'area non esistano sentieri. Lo sfondo della mappa è indipendente dai vettori usati nell'analisi.
 
-La prima richiesta può attendere fino a 60 secondi per ciascuno dei due server. Dopo errori temporanei GeoLichen applica pause progressive condivise tra analisi: cambiare buffer non le aggira. Con 406/429 rispetta il rifiuto o il limite segnalato; non continuare a rilanciare.
+GeoLichen usa l’istanza regionale Dresel selezionata. Dopo errori temporanei applica pause progressive. Le aree grandi vengono suddivise in quattro richieste consecutive. Con 406 o 429 attendi la pausa segnalata.
 
-Il plugin può riusare risposte complete con copertura verificata: cache fresca per 24 ore e, dopo un errore, archivio fino a 30 giorni con avviso di età. Gli archivi su disco restano dopo la chiusura di QGIS. Una zona mai scaricata richiede invece dati disponibili online o un layer locale.
+Il plugin può riusare risposte complete con copertura verificata: cache fresca per 24 ore e, dopo un errore, archivio fino a 30 giorni con avviso di età. Gli archivi su disco restano dopo la chiusura di QGIS. Per preparare una zona senza archivio utilizzabile, il servizio deve rispondere al download.
 
-Per continuare con dati locali, carica per esempio i percorsi REL, selezionali in **Configurazione → Accessibilità → Layer** e disattiva l'acquisizione OSM se vuoi usare soltanto quelli. Controlla copertura e data del layer. Se i percorsi mancano, interpreta il risultato tenendo conto dell'evidenza non disponibile.
+Apri **Area di interesse e dati online → Stampa errore…** per leggere, copiare o stampare il dettaglio. Se mancano i sentieri preparati, l’analisi ecologica può continuare senza la distanza dai percorsi.
 
 <a id="lentezza"></a>
 
 ## L'analisi è lenta
 
-Apri **Plugins → GeoLichen → GeoLichen — Performance e robustezza**. Confronta **download_sentieri_osm** e **calcolo_ecologico**: il tempo di rete non è il tempo del motore ecologico.
+Apri **Plugins → GeoLichen → GeoLichen — Performance e robustezza**. Confronta **download_sentieri_osm** e **Calcolo ecologico** per distinguere l’acquisizione dei dati dal lavoro del motore. Sotto il totale ecologico trovi griglia, indice dei sentieri, campionamento e punteggi, raffinamento, graduatoria, incertezza e creazione dei layer. I tempi delle fasi sono già compresi nel totale. Sotto **Campionamento e punteggi** trovi il dettaglio della griglia iniziale per quota DEM, pendenza ed esposizione, singoli layer, distanze dal bosco e dai sentieri, score ecologico e GSS. Ogni riga somma le chiamate svolte in un’analisi. Il JSON riporta anche il numero di chiamate per operazione. Il raffinamento riusa l’indice di questo buffer e comprende il campionamento e i punteggi dei nuovi candidati.
 
 Controlla estensione del buffer, numero dei candidati e posizione dei file. Preferisci dati pertinenti su disco locale; per molte analisi nella stessa regione puoi preparare layer sentieristici locali. Prova **Punti candidati** se vuoi evitare la produzione della superficie; la scelta di visualizzazione non cambia la formula degli score. Non ridurre arbitrariamente l'area solo per accelerare.
 
@@ -142,3 +144,7 @@ Se QGIS mostra un errore di certificato HTTPS, scegli **Abort**, senza salvare u
 Attiva **Registra dettagli diagnostici** nella finestra Performance e consulta **Visualizza → Pannelli → Messaggi di log → GeoLichen**. Per una [segnalazione su GitHub](https://github.com/LucaGrazia0/geolichens/issues) indica sistema operativo, versione QGIS e GeoLichen, comando premuto e testo dell'errore. Rimuovi dati riservati dai report prima di condividerli.
 
 [Torna alla guida rapida](GUIDA_RAPIDA.md) · [Score e incertezze](SCORE_E_INCERTEZZE.md)
+
+### Servizio Dresel dalla 15.6.39
+
+Controlla **Area di interesse e dati online → Servizio / regione OSM**. Per l’Italia usa **Europa**. Un risultato vuoto può indicare una regione sbagliata. Dopo 429 o 504 attendi la pausa indicata, senza riavviare continuamente l’analisi. [Servizio, copertura e licenze](DRESEL_OSM.md). I riferimenti ai due server precedenti descrivono le vecchie versioni.

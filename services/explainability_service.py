@@ -13,7 +13,7 @@ class ExplainabilityService:
         "accessibility": "Accessibilità",
     }
     ENV_LABELS = {
-        "substrate": "Substrato",
+        "substrate": "Substrato del candidato (GIS)",
         "lithology": "Litologia",
         "ph": "pH",
         "habitat": "Habitat",
@@ -70,8 +70,10 @@ class ExplainabilityService:
             return default
 
         group = self._as_text(first("substrate_group", "environmental_group"), "unknown").lower()
-        raw = self._as_text(first("substrate_raw", "record_substrate", "substrate"), "Non disponibile")
         source = self._as_text(first("substrate_source"), "Non tracciata")
+        from_italic = source.lower().startswith("italic")
+        observed = None if from_italic else first("record_substrate_raw", "record_substrate", "substrate_raw")
+        raw = self._as_text(observed, "Non disponibile")
         reason = self._as_text(
             first("substrate_resolution_reason", "substrate_reason"),
             "Motivazione non registrata",
@@ -93,8 +95,7 @@ class ExplainabilityService:
         use_soil = layer_decision.get("use_soil")
         use_trees = layer_decision.get("use_trees")
 
-        italic_role = "fallback" if source == "italic_profile" else "supporto ecologico"
-        italic_overrode = bool(source == "italic_profile" and not locked)
+        italic_role = "fallback" if from_italic else "supporto ecologico"
 
         group_labels = {
             "rock": "Roccia",
@@ -102,6 +103,7 @@ class ExplainabilityService:
             "epiphyte": "Epifita",
             "lignicolous": "Lignicolo",
             "moss": "Muscicolo",
+            "other": "Altro supporto riconosciuto",
             "unknown": "Non determinato",
         }
         pipeline_labels = {
@@ -110,6 +112,7 @@ class ExplainabilityService:
             "epiphyte": "Pipeline arborea/forestale",
             "lignicolous": "Pipeline legno/foresta",
             "moss": "Pipeline suolo/microhabitat",
+            "other": "Pipeline ambientale generica",
             "unknown": "Pipeline ambientale generica",
         }
 
@@ -128,7 +131,7 @@ class ExplainabilityService:
             "use_soil": use_soil,
             "use_trees": use_trees,
             "italic_role": italic_role,
-            "italic_changed_substrate": italic_overrode,
+            "italic_changed_substrate": False,
             "decision_flow": [
                 "Specimen Label",
                 "Substrate Resolution",
@@ -210,6 +213,11 @@ class ExplainabilityService:
         for key, field in value_keys.items():
             score = self._num(env.get(field))
             status = statuses.get(key, "valutato" if score is not None else "non valutato")
+            reason = reasons.get(key)
+            if key == "lithology" and status in {"mancante", "non valutato"} and (env.get("rock_type") or env.get("rock_raw")):
+                status = "rilevata"
+                if not reason or reason == "Dato del candidato non disponibile":
+                    reason = "Litologia del candidato disponibile. Confronto diretto senza punteggio."
             effective_weight = effective_weights.get(key, nominal_weights.get(key))
             contribution = self._num(contributions.get(key))
             if contribution is None and score is not None and effective_weight is not None:
@@ -222,7 +230,7 @@ class ExplainabilityService:
                 "weight": nominal_weights.get(key),
                 "effective_weight": effective_weight,
                 "contribution": contribution,
-                "reason": reasons.get(key) or "Motivazione non registrata",
+                "reason": reason or "Motivazione non registrata",
             })
         neutral = self._num(env.get("environmental_neutral_contribution"))
         if neutral is not None:
@@ -283,6 +291,7 @@ class ExplainabilityService:
             env.get("substrate_source"),
             constraints.get("substrate_source"),
         ) or "unknown"
+        from_italic = str(source).lower().startswith("italic")
         locked_raw = self._first_present(
             env.get("substrate_locked"),
             constraints.get("substrate_locked"),
@@ -308,6 +317,7 @@ class ExplainabilityService:
             "moss": "soil",
             "epiphyte": "trees",
             "lignicolous": "trees",
+            "other": "generic",
             "unknown": "generic",
         }
         pipeline = primary_layer or pipeline_by_group.get(str(group).lower(), "generic")
@@ -322,11 +332,10 @@ class ExplainabilityService:
             constraints.get("italic_role"),
         )
         if not italic_role:
-            italic_role = "fallback" if source == "italic_profile" else "supporto ecologico"
-        italic_overrode = bool(source == "italic_profile" and not locked)
+            italic_role = "fallback" if from_italic else "supporto ecologico"
 
         return {
-            "raw_observation": raw,
+            "raw_observation": None if from_italic else raw,
             "group": str(group),
             "source": str(source),
             "locked": locked,
@@ -335,7 +344,7 @@ class ExplainabilityService:
             "pipeline": str(pipeline),
             "italic_used": italic_used,
             "italic_role": italic_role,
-            "italic_overrode_substrate": italic_overrode,
+            "italic_overrode_substrate": False,
             "trace_complete": source != "unknown" and str(group).lower() != "unknown",
         }
 
@@ -426,10 +435,18 @@ class ExplainabilityService:
             delta = abs(altitude - record_alt)
         if delta is not None:
             items.append(f"Differenza di quota: {delta:.1f} m")
+        if env.get("fitoclimate_label"):
+            items.append(f"Fitoclima del candidato: {env['fitoclimate_label']}")
+        if env.get("fitoclimate_italic"):
+            items.append(f"Confronto indicativo con ITALIC: {env['fitoclimate_italic']}")
         if env.get("rock_type") or env.get("rock_raw"):
             items.append(f"Litologia osservata: {env.get('rock_type') or env.get('rock_raw')}")
-        if env.get("substrate"):
-            items.append(f"Substrato osservato: {env.get('substrate')}")
+        substrate = env.get("substrate")
+        legacy_forest = str(substrate or "").strip().lower() in {"bosco", "forest"}
+        if substrate and not legacy_forest:
+            items.append(f"Substrato del candidato (GIS): {substrate}")
+        if env.get("tree_observation_source") == "forest_polygon" or legacy_forest:
+            items.append(f"Copertura forestale (GIS): {env.get('tree_raw') or 'bosco'}")
         if env.get("forest_dist_m") is not None:
             try:
                 items.append(f"Distanza dalla copertura forestale: {float(env.get('forest_dist_m')):.1f} m")

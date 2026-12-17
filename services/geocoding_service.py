@@ -60,9 +60,11 @@ class GeocodingService:
         self.client = PhotonGeocoder(endpoint, timeout, cache_dir)
         self._lookup_error = None
         self.auto_expand = False
+        self.cache_only = False
         self.archive = ConfirmedLocalitiesService(Path(cache_dir) / 'confirmed_localities.json' if cache_dir else None)
         self.use_archive = True
         self.municipality_boundary = None
+        self.search_polygon = None
         self.last_warning = ''
 
     def set_endpoint(self, endpoint):
@@ -80,6 +82,17 @@ class GeocodingService:
 
     def _normalize(self, text):
         return normalize_name(text)
+
+    def _within_search_polygon(self, feature):
+        if self.search_polygon is None:
+            return True
+        from qgis.core import QgsGeometry, QgsPointXY
+        coordinates = feature.get('center') or (feature.get('geometry') or {}).get('coordinates') or ()
+        try:
+            point = QgsGeometry.fromPointXY(QgsPointXY(float(coordinates[0]), float(coordinates[1])))
+        except (IndexError, TypeError, ValueError):
+            return False
+        return self.search_polygon.intersects(point)
 
     def _boundary_match(self, feature):
         """Use a loaded administrative polygon, never its bounding rectangle."""
@@ -130,6 +143,16 @@ class GeocodingService:
         return "poi,place,locality,municipality,county"
 
     def _call(self, query_text, limit=10, types_param=None, proximity=None):
+        if self.cache_only:
+            for focus in ([proximity, None] if proximity else [None]):
+                try:
+                    data = self.client.search(query_text, self.bbox, focus, limit, cache_only=True)
+                except OSError:
+                    continue
+                for feature in data.get('features', []):
+                    feature['_geolichen_cached_response'] = True
+                return data
+            return {'features': []}
         if self._lookup_error:
             # A failed town request must not suppress valid cached localities.
             # Try the same context, then a previously un-biased request. Both
@@ -406,7 +429,7 @@ class GeocodingService:
                 types_param=self._types_param(ref_type),
                 proximity=municipality_center,
             )
-            features = data.get("features", [])
+            features = [f for f in data.get("features", []) if self._within_search_polygon(f)]
             # A road named after a pass or peak is not that natural feature.
             natural_intent = ref_type in ('pass', 'summit', 'summit_peak', 'mountain_area', 'mountain_group', 'valley')
             natural_intent = natural_intent or (ref_type != 'trail' and locality_kind(original_query or query_text) in (
@@ -566,7 +589,7 @@ class GeocodingService:
         return out
 
     def _choose_best_from_candidates(self, candidates, municipality_center=None):
-        candidates = self._dedupe_features(candidates)
+        candidates = self._dedupe_features([f for f in candidates if self._within_search_polygon(f)])
         for f in candidates:
             self._annotate_candidate_scope(f, municipality_center)
         # Keep alternatives visible: distance to the town center is not proof
@@ -575,11 +598,14 @@ class GeocodingService:
         pool = sorted(pool, key=self._ranking_key, reverse=True)
         return pool[0] if pool else None, pool
 
-    def _search_reference(self, name, kind, municipality, center, tried, attempted):
+    def _search_reference(self, name, kind, municipality, center, tried, attempted, administrative_hint=''):
         """A partial hit must not stop the quick search; avoid duplicate work."""
         found = []
         effective_kind = locality_kind(name) if kind in (None, 'locality', 'generic_toponym') else kind
-        for query in search_variants(name, municipality)[:3]:
+        queries = search_variants(name, municipality)
+        if administrative_hint and not municipality and queries:
+            queries.insert(0, f'{queries[0]}, {administrative_hint}')
+        for query in queries[:3]:
             key = (self._normalize(query), self._normalize(name), effective_kind)
             if key not in attempted:
                 tried.append((effective_kind, query))
@@ -629,6 +655,7 @@ class GeocodingService:
         attempted = {}
 
         local = self.archive.lookup(locality_text, municipality_value, self.bbox) if self.use_archive else []
+        local = [f for f in local if self._within_search_polygon(f)]
         if local:
             for f in local:
                 f['_geolichen_query'] = locality_text
@@ -652,7 +679,8 @@ class GeocodingService:
                     continue
                 all_candidates.extend(self._search_reference(
                     ref.normalized_name, ref.ref_type, municipality_hint,
-                    municipality_center, tried, attempted))
+                    municipality_center, tried, attempted,
+                    getattr(locality_parse_result, 'administrative_hint', '')))
 
         if locality_text:
             all_candidates.extend(self._search_reference(
@@ -746,6 +774,7 @@ class GeocodingService:
                                   self.client.endpoint, self.client.cache_dir)
         worker.use_archive, worker.archive = self.use_archive, self.archive
         worker.municipality_boundary = self.municipality_boundary
+        worker.search_polygon = self.search_polygon
         worker.client.max_requests = self.client.max_requests
         result = worker.search_more(query, municipality, lookup_municipality=False)
         if not result.candidates:

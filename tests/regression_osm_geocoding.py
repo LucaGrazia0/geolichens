@@ -1,5 +1,6 @@
 """QGIS tests for OSM locality normalization, caching, limits and request failures."""
 import copy
+from email.utils import formatdate
 import importlib.util
 import json
 import os
@@ -40,10 +41,17 @@ FETCH = 'geolichen.services.osm_geocoding_service.fetch_text'
 
 class OsmGeocodingRegression(unittest.TestCase):
     def setUp(self):
+        overpass_transport._busy_backoff.clear()
+        overpass_transport._cooldown_until.clear()
+        self.addCleanup(overpass_transport._busy_backoff.clear)
+        self.addCleanup(overpass_transport._cooldown_until.clear)
         OsmTrailService._recent_failures.clear()
         self.addCleanup(OsmTrailService._recent_failures.clear)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        profile = patch.object(QgsApplication, 'qgisSettingsDirPath', return_value=self.temp.name)
+        profile.start()
+        self.addCleanup(profile.stop)
         self.service = GeocodingService(cache_dir=self.temp.name)
         self.service.client.MIN_INTERVAL_S = 0
 
@@ -242,7 +250,111 @@ class OsmGeocodingRegression(unittest.TestCase):
         request, body = blocking.post.call_args.args
         self.assertIn(b'GeoLichen', bytes(request.rawHeader(b'User-Agent')))
         self.assertIn(b'data=', bytes(body))
-        self.assertIn('overpass', endpoint)
+        self.assertEqual(endpoint, OsmTrailService.DEFAULT_ENDPOINT)
+
+    def test_network_operation_canceled_is_explained_and_backed_off(self):
+        blocking=self.blocking_reply()
+        blocking.reply.return_value.error.return_value=QNetworkReply.NetworkError.OperationCanceledError
+        with patch.object(overpass_transport,'QgsBlockingNetworkRequest',return_value=blocking):
+            payload,error,endpoint=OsmTrailService()._download('query')
+        self.assertIsNone(payload)
+        self.assertIn('interrotta da rete/QGIS',error)
+        self.assertIn('timeout QGIS',error)
+        self.assertIn('non significa assenza',error)
+        self.assertIn(endpoint,overpass_transport._busy_backoff)
+
+    def test_user_feedback_cancellation_is_distinct_from_timeout_and_has_no_backoff(self):
+        from qgis.core import QgsFeedback
+        feedback=QgsFeedback();blocking=self.blocking_reply()
+        blocking.post.side_effect=lambda *a,**kw:feedback.cancel()
+        before=dict(overpass_transport._busy_backoff)
+        with patch.object(overpass_transport,'QgsBlockingNetworkRequest',return_value=blocking):
+            payload,error,_=OsmTrailService()._download('query',feedback=feedback)
+        self.assertIsNone(payload)
+        self.assertIn('annullato dall’utente',error)
+        self.assertEqual(overpass_transport._busy_backoff,before)
+
+    def test_dresel_selected_region_is_the_only_network_destination(self):
+        from geolichen.services.overpass_provider import DRESEL_REGIONS
+        for label, endpoint in DRESEL_REGIONS:
+            with self.subTest(region=label):
+                service = OsmTrailService(endpoint=endpoint)
+                self.assertEqual(service.endpoints, (endpoint,))
+                blocking = self.blocking_reply(status=429)
+                with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=blocking) as factory:
+                    payload, error, _ = service._download('query')
+                self.assertIsNone(payload)
+                self.assertEqual(factory.call_count, 1)
+                self.assertIn('429', error)
+                overpass_transport._cooldown_until.clear()
+
+    def test_regions_do_not_reuse_each_others_empty_caches(self):
+        from geolichen.services.overpass_provider import DRESEL_REGIONS
+        europe = OsmTrailService(query_margin_m=0)
+        asia = OsmTrailService(endpoint=dict(DRESEL_REGIONS)['Asia'], query_margin_m=0)
+        bbox = (46.04, 10.19, 46.06, 10.21)
+        path = self.store_covered_archive(europe, bbox, {'elements': []})
+        self.assertNotEqual(str(path), asia._cache_path(bbox, asia.build_query(bbox)))
+        self.assertIsNone(asia._covering_cache(asia._cache_path(bbox, asia.build_query(bbox)), bbox))
+        geometry = QgsGeometry.fromRect(QgsRectangle(10.199, 46.049, 10.202, 46.052))
+        with patch.object(asia, '_download', return_value=({'elements': []}, None, asia.endpoint)):
+            result = asia.fetch(geometry)
+        self.assertFalse(result.from_cache)
+        self.assertIn('regione Dresel', result.warning)
+        self.assertIn('Asia', result.warning)
+
+    def test_legacy_global_exact_archive_keeps_age_and_unknown_endpoint(self):
+        import hashlib
+        from geolichen.services.overpass_provider import LEGACY_UNKNOWN_ENDPOINT
+        service = OsmTrailService(query_margin_m=0)
+        geometry = QgsGeometry.fromRect(QgsRectangle(10.199, 46.049, 10.202, 46.052))
+        bbox = (46.049, 10.199, 46.052, 10.202)
+        query = service.build_query(bbox)
+        current = Path(service._cache_path(bbox, query))
+        oldkey = hashlib.sha256((service.CACHE_VERSION + repr(tuple(round(v, 5) for v in bbox)) + query).encode()).hexdigest()
+        legacy = current.parent / (oldkey + '.json')
+        service._write_cache(str(legacy), self.trail_payload([[(10.198, 46.05), (10.205, 46.05)]]))
+        oldtime = time.time() - 48 * 3600
+        os.utime(legacy, (oldtime, oldtime))
+        with patch.object(service, '_download', return_value=(None, 'HTTP 502', service.endpoint)):
+            result = service.fetch(geometry)
+        self.assertTrue(result.success, result.error)
+        self.assertTrue(result.from_cache)
+        self.assertEqual(result.endpoint, LEGACY_UNKNOWN_ENDPOINT)
+        self.assertEqual(legacy.stat().st_mtime, oldtime)
+        self.assertFalse(current.exists())
+
+    def test_overpass_serializes_clients_and_releases_lock_after_exception(self):
+        from threading import Lock
+        lock = Lock()
+        blocking = self.blocking_reply()
+        with patch.object(overpass_transport, '_request_lock', lock):
+            lock.acquire()
+            with patch.object(overpass_transport, 'QgsBlockingNetworkRequest') as factory:
+                payload, error, _ = OsmTrailService()._download('query')
+            self.assertIsNone(payload)
+            self.assertIn('già in corso', error)
+            factory.assert_not_called()
+            lock.release()
+            with patch.object(overpass_transport, '_download_overpass', side_effect=RuntimeError('test')):
+                with self.assertRaises(RuntimeError):
+                    OsmTrailService()._download('query')
+            self.assertFalse(lock.locked())
+            with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=blocking):
+                self.assertIsNone(OsmTrailService()._download('query')[1])
+
+    def test_downloaded_trail_metadata_retains_attribution_and_osm_date(self):
+        service = OsmTrailService(query_margin_m=0)
+        payload = self.trail_payload([[(10.198, 46.05), (10.205, 46.05)]])
+        payload['osm3s'] = {'timestamp_osm_base': '2026-11-30T21:26:17Z'}
+        geometry = QgsGeometry.fromRect(QgsRectangle(10.199, 46.049, 10.202, 46.052))
+        with patch.object(service, '_download', return_value=(payload, None, service.endpoint)):
+            result = service.fetch(geometry)
+        self.assertTrue(result.success, result.error)
+        self.assertIn('OpenStreetMap', result.layer.metadata().rights()[0])
+        self.assertIn('ODbL', result.layer.metadata().licenses()[0])
+        self.assertEqual(result.layer.customProperty('geolichen/osm_data_timestamp'), payload['osm3s']['timestamp_osm_base'])
+        self.assertEqual(result.layer.customProperty('geolichen/osm_endpoint'), service.endpoint)
 
     def test_trail_network_wait_allows_queue_without_raising_server_query_budget(self):
         service = OsmTrailService()
@@ -371,18 +483,73 @@ class OsmGeocodingRegression(unittest.TestCase):
         self.assertIsNone(payload)
         self.assertIn('Query timed out', error)
 
-    def test_overpass_busy_status_is_reported_and_uses_existing_fallback(self):
-        busy, available = self.blocking_reply(status=502), self.blocking_reply()
-        with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', side_effect=[busy, available]):
+    def test_selected_dresel_busy_response_does_not_rotate_to_other_hosts(self):
+        busy = self.blocking_reply(status=502)
+        with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=busy) as factory:
             payload, error, endpoint = OsmTrailService()._download('query')
-        self.assertEqual(payload, {'elements': []})
-        self.assertIsNone(error)
-        self.assertIn('private.coffee', endpoint)
-        with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=busy):
-            payload, error, _ = overpass_transport.download_overpass('query', ('http://localhost/busy',), 5)
         self.assertIsNone(payload)
+        self.assertEqual(factory.call_count, 1)
+        self.assertEqual(endpoint, OsmTrailService.DEFAULT_ENDPOINT)
         self.assertIn('502', error)
         self.assertIn('server occupato', error)
+
+    def test_busy_backoff_is_shared_across_queries_clients_and_does_not_wait(self):
+        blocking = self.blocking_reply(status=502)
+        endpoints = ('http://localhost/busy',)
+        with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=blocking), \
+             patch.object(overpass_transport.time, 'monotonic', return_value=100):
+            first = overpass_transport.download_overpass('one area', endpoints, 5)
+            second = overpass_transport.download_overpass('another area', endpoints, 5)
+        self.assertIn('sospeso per 60 s', first[1])
+        self.assertIn('Pausa progressiva', second[1])
+        self.assertEqual(blocking.post.call_count, 1)
+        self.assertEqual(overpass_transport._busy_backoff[endpoints[0]][0], 1)
+        with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=blocking), \
+             patch.object(overpass_transport.time, 'monotonic', return_value=161):
+            third = overpass_transport.download_overpass('third area', endpoints, 5)
+        self.assertIn('sospeso per 120 s', third[1])
+        self.assertEqual(blocking.post.call_count, 2)
+
+    def test_busy_backoff_caps_at_fifteen_minutes_and_success_resets_it(self):
+        endpoint = 'http://localhost/busy'
+        busy, good = self.blocking_reply(status=502), self.blocking_reply()
+        now = 100
+        with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=busy):
+            for delay in (60, 120, 240, 480, 900, 900):
+                with patch.object(overpass_transport.time, 'monotonic', return_value=now):
+                    _, error, _ = overpass_transport.download_overpass('query', (endpoint,), 5)
+                self.assertIn(f'sospeso per {delay} s', error)
+                now += delay + 1
+        with patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=good), \
+             patch.object(overpass_transport.time, 'monotonic', return_value=now):
+            self.assertIsNone(overpass_transport.download_overpass('query', (endpoint,), 5)[1])
+        self.assertNotIn(endpoint, overpass_transport._busy_backoff)
+
+    def test_retry_after_and_active_primary_backoff_respect_existing_alternative(self):
+        busy, good = self.blocking_reply(status=503), self.blocking_reply()
+        busy.reply.return_value.rawHeader.return_value = b'1800'
+        endpoints = ('http://localhost/primary', 'http://localhost/alternative')
+        with patch.object(overpass_transport.time, 'monotonic', return_value=100), \
+             patch.object(overpass_transport, 'QgsBlockingNetworkRequest', side_effect=[busy, good, good]) as factory:
+            self.assertIsNone(overpass_transport.download_overpass('query', endpoints, 5)[1])
+            self.assertIsNone(overpass_transport.download_overpass('another area', endpoints, 5)[1])
+        self.assertEqual(factory.call_count, 3)
+        self.assertEqual(overpass_transport._busy_backoff[endpoints[0]][1], 1900)
+        good.reply.return_value.rawHeader.return_value = formatdate(1900, usegmt=True).encode()
+        with patch.object(overpass_transport.time, 'time', return_value=100):
+            self.assertEqual(overpass_transport._retry_after(good.reply()), 1800)
+        for value in (b'', b'garbage', b'-1'):
+            good.reply.return_value.rawHeader.return_value = value
+            self.assertEqual(overpass_transport._retry_after(good.reply()), 0)
+
+    def test_rate_limit_retry_after_stops_all_fallback(self):
+        limited = self.blocking_reply(status=429)
+        limited.reply.return_value.rawHeader.return_value = b'3600'
+        with patch.object(overpass_transport.time, 'monotonic', return_value=100), \
+             patch.object(overpass_transport, 'QgsBlockingNetworkRequest', return_value=limited):
+            overpass_transport.download_overpass('query', ('http://localhost/one', 'http://localhost/two'), 5)
+        self.assertEqual(limited.post.call_count, 1)
+        self.assertEqual(overpass_transport._cooldown_until['http://localhost/one'], 3700)
 
     def test_overpass_deadline_cancellation_is_reported_and_timer_is_cleaned(self):
         blocking = self.blocking_reply()
@@ -455,6 +622,7 @@ class OsmGeocodingRegression(unittest.TestCase):
         self.assertEqual(download.call_count, 1)
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(path.stat().st_mtime, old_time)
+        self.assertTrue(Path(str(path) + '.coverage.json').is_file())
         self.assertTrue(first.layer.customProperty('geolichen/osm_archive_fallback'))
         feature = next(first.layer.getFeatures())
         self.assertLessEqual(feature.geometry().difference(geometry).length(), 1e-10)
@@ -504,6 +672,112 @@ class OsmGeocodingRegression(unittest.TestCase):
         self.assertNotIn('non aggiornato', result.warning or '')
         self.assertEqual(download.call_count, 1)
 
+    def store_covered_archive(self, service, bbox, payload, days=0):
+        query = service.build_query(bbox)
+        path = Path(service._cache_path(bbox, query))
+        self.assertTrue(service._write_cache(str(path), payload))
+        timestamp = time.time() - days * 86400
+        os.utime(path, (timestamp, timestamp))
+        service._write_coverage(str(path), bbox, query, service.endpoint)
+        return path
+
+    def test_fresh_covering_archive_reuses_without_network_and_reclips_after_restart(self):
+        service = OsmTrailService(query_margin_m=0)
+        payload = self.trail_payload([[(10.198, 46.05), (10.205, 46.05)]])
+        path = self.store_covered_archive(service, (46.04, 10.19, 46.06, 10.21), payload)
+        original, timestamp = path.read_bytes(), path.stat().st_mtime
+        geometry = QgsGeometry.fromRect(QgsRectangle(10.199, 46.049, 10.202, 46.052))
+        # A new instance can recover metadata stored by a prior QGIS session.
+        other = OsmTrailService(query_margin_m=0)
+        with patch.object(other, '_download') as download:
+            result = other.fetch(geometry)
+        download.assert_not_called()
+        self.assertTrue(result.success, result.error)
+        self.assertTrue(result.from_cache)
+        self.assertIn('copertura completa', result.warning)
+        self.assertTrue(result.layer.customProperty('geolichen/osm_cache_covering_area'))
+        feature = next(result.layer.getFeatures())
+        self.assertLessEqual(feature.geometry().difference(geometry).length(), 1e-10)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(path.stat().st_mtime, timestamp)
+        self.assertEqual(len(list(path.parent.glob('*.json'))), 2)
+
+    def test_expired_covering_archive_recovers_after_failure_without_refreshing_it(self):
+        service = OsmTrailService(query_margin_m=0)
+        payload = self.trail_payload([[(10.198, 46.05), (10.205, 46.05)]])
+        path = self.store_covered_archive(service, (46.04, 10.19, 46.06, 10.21), payload, days=2)
+        timestamp = path.stat().st_mtime
+        geometry = QgsGeometry.fromRect(QgsRectangle(10.199, 46.049, 10.202, 46.052))
+        with patch.object(service, '_download', return_value=(None, 'Overpass HTTP 502', service.endpoint)) as download:
+            first = service.fetch(geometry)
+            second = service.fetch(geometry)
+        self.assertTrue(first.success, first.error)
+        self.assertTrue(second.success, second.error)
+        self.assertIn('2.0 giorni', first.warning)
+        self.assertIn('non aggiornato', first.warning)
+        self.assertTrue(first.layer.customProperty('geolichen/osm_archive_fallback'))
+        self.assertEqual(path.stat().st_mtime, timestamp)
+        self.assertEqual(download.call_count, 1)
+
+    def test_incomplete_area_or_missing_provenance_cannot_prove_coverage(self):
+        service = OsmTrailService(query_margin_m=0)
+        # Long ways can cross a second area without proving all ways were queried there.
+        payload = self.trail_payload([[(10.18, 46.05), (10.22, 46.05)]])
+        path = self.store_covered_archive(service, (46.04, 10.19, 46.06, 10.20), payload)
+        requested = (46.049, 10.199, 46.052, 10.202)
+        self.assertIsNone(service._covering_cache(str(path.parent / 'other.json'), requested))
+        Path(str(path) + '.coverage.json').unlink()
+        self.assertIsNone(service._covering_cache(str(path.parent / 'other.json'), (46.049, 10.195, 46.052, 10.199)))
+
+    def test_covering_archive_rejects_partial_response_bad_hash_and_false_metadata(self):
+        service = OsmTrailService(query_margin_m=0)
+        payload = self.trail_payload([[(10.198, 46.05), (10.205, 46.05)]])
+        bbox = (46.04, 10.19, 46.06, 10.21)
+        path = self.store_covered_archive(service, bbox, payload)
+        requested = (46.049, 10.199, 46.052, 10.202)
+        other = str(path.parent / 'other.json')
+        metadata_path = Path(str(path) + '.coverage.json')
+        original_metadata = json.loads(metadata_path.read_text())
+        for field, value in (
+                ('highways', ['service']), ('version', 'old'), ('endpoint', 'https://unrelated.invalid/api'),
+                ('query_sha256', 'bad'), ('payload_sha256', 'bad'), ('payload_sha256', None), ('acquired_at', float('nan')),
+                ('acquired_at', time.time() + 86400), ('bbox', [46.03, 10.18, 46.07, 10.22])):
+            metadata = dict(original_metadata, **{field: value})
+            metadata_path.write_text(json.dumps(metadata))
+            with self.subTest(field=field, value=value):
+                self.assertIsNone(service._covering_cache(other, requested))
+        metadata_path.write_text(json.dumps(original_metadata))
+        path.write_text(json.dumps(dict(payload, remark='partial runtime error')))
+        service._write_coverage(str(path), bbox, service.build_query(bbox), service.endpoint)
+        self.assertIsNone(service._covering_cache(other, requested))
+
+    def test_covering_cache_rejects_old_or_disabled_data_and_prefers_recent_data(self):
+        service = OsmTrailService(query_margin_m=0)
+        payload = self.trail_payload([[(10.198, 46.05), (10.205, 46.05)]])
+        old = self.store_covered_archive(service, (46.04, 10.19, 46.06, 10.21), payload, days=31)
+        requested = (46.049, 10.199, 46.052, 10.202)
+        other = str(old.parent / 'other.json')
+        self.assertIsNone(service._covering_cache(other, requested, allow_expired=True))
+        fresh = self.store_covered_archive(service, (46.03, 10.18, 46.07, 10.22), payload)
+        self.assertEqual(service._covering_cache(other, requested)[1], str(fresh))
+        service.cache_ttl_hours = 0
+        self.assertIsNone(service._covering_cache(other, requested, allow_expired=True))
+
+    def test_legacy_exact_cache_gains_coverage_without_rewriting_payload(self):
+        service = OsmTrailService(query_margin_m=0)
+        geometry = QgsGeometry.fromRect(QgsRectangle(10.199, 46.049, 10.202, 46.052))
+        bbox = (46.049, 10.199, 46.052, 10.202)
+        path = Path(service._cache_path(bbox, service.build_query(bbox)))
+        path.write_text(json.dumps(self.trail_payload([[(10.198, 46.05), (10.205, 46.05)]])))
+        original, timestamp = path.read_bytes(), path.stat().st_mtime
+        with patch.object(service, '_download') as download:
+            result = service.fetch(geometry)
+        self.assertTrue(result.success, result.error)
+        download.assert_not_called()
+        self.assertTrue(Path(str(path) + '.coverage.json').exists())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(path.stat().st_mtime, timestamp)
+
     def test_trails_fetch_builds_real_line_attributes_and_reuses_cache(self):
         payload = {'elements': [{'type': 'way', 'id': 12345, 'tags': {
             'highway': 'path', 'name': 'Synthetic test trail', 'sac_scale': 'hiking'},
@@ -522,6 +796,32 @@ class OsmGeocodingRegression(unittest.TestCase):
         self.assertGreater(feature.geometry().length(), 0)
         self.assertTrue(cached.from_cache)
         self.assertEqual(download.call_count, 1)
+
+    def test_large_dresel_area_merges_four_requests_and_caches_complete_result(self):
+        service = OsmTrailService()
+        # A synthetic provider reply keeps the live server out of this test.
+        geometry = QgsGeometry.fromRect(QgsRectangle(9.7, 45.7, 10.7, 46.5))
+        payload = self.trail_payload([[(10.2, 46.05), (10.3, 46.06)]])
+        with patch.object(service, '_download', return_value=(payload, None, service.endpoint)) as download:
+            result = service.fetch(geometry)
+            cached = service.fetch(geometry)
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.feature_count, 1)
+        self.assertTrue(cached.from_cache)
+        self.assertEqual(download.call_count, 4)
+        self.assertEqual(len({call.args[0] for call in download.call_args_list}), 4)
+
+    def test_failed_dresel_quadrant_does_not_publish_partial_data(self):
+        service = OsmTrailService()
+        geometry = QgsGeometry.fromRect(QgsRectangle(9.7, 45.7, 10.7, 46.5))
+        payload = self.trail_payload([[(10.2, 46.05), (10.3, 46.06)]])
+        responses = [(payload, None, service.endpoint), (None, 'HTTP 504', service.endpoint)]
+        with patch.object(service, '_download', side_effect=responses) as download:
+            result = service.fetch(geometry)
+        self.assertFalse(result.success)
+        self.assertIn('Sottoarea 2/4', result.error)
+        self.assertIsNone(result.layer)
+        self.assertEqual(download.call_count, 2)
 
     def test_locality_resolver_preserves_osm_polygon_geometry_and_cache(self):
         payload = {'elements': [{'type': 'way', 'id': 6789, 'tags': {

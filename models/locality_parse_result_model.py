@@ -17,6 +17,7 @@ class LocalityParseResultModel:
     cleaned_text: str
     references: List[LocalityReference] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    administrative_hint: str = ""
 
     def get_first_by_type(self, ref_type: str) -> Optional[LocalityReference]:
         for ref in self.references:

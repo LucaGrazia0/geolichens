@@ -8,6 +8,30 @@ from qgis.core import Qgis, QgsProject
 from ..services import diagnostics_service
 
 
+ECOLOGICAL_PHASE_LABELS = {
+    "ecologia_griglia": "Griglia iniziale",
+    "ecologia_indice_sentieri": "Indice dei sentieri",
+    "ecologia_campionamento_e_punteggi": "Campionamento e punteggi",
+    "ecologia_raffinamento": "Raffinamento locale",
+    "ecologia_graduatoria": "Graduatoria finale",
+    "ecologia_incertezza": "Incertezza e stabilità",
+    "ecologia_superficie": "Suitability Surface",
+    "ecologia_layer_punti": "Layer dei punti",
+}
+SAMPLING_PHASE_LABELS = {
+    "campionamento_dem_quota": "DEM — quota",
+    "campionamento_dem_terreno": "DEM — pendenza ed esposizione",
+    "campionamento_geologia": "Lettura geologia",
+    "campionamento_suolo": "Lettura suolo",
+    "campionamento_bosco": "Lettura bosco",
+    "campionamento_distanza_bosco": "Distanza dal bosco",
+    "campionamento_fitoclima": "Lettura fitoclima",
+    "campionamento_distanza_sentieri": "Distanza dai sentieri",
+    "campionamento_score_ecologico": "Score ecologico",
+    "campionamento_gss": "GSS — punteggio finale",
+}
+
+
 class PerformanceDialog(QDialog):
     def __init__(self, iface, performance_service, parent=None):
         super().__init__(parent or iface.mainWindow())
@@ -18,8 +42,8 @@ class PerformanceDialog(QDialog):
 
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "Diagnostica osservativa: misura le operazioni già eseguite e controlla lo stato del progetto. "
-            "Non modifica GSS, ranking, MCI, SSI o incertezza."
+            "I tempi delle fasi sono compresi nel totale «Calcolo ecologico». "
+            "Sotto «Campionamento e punteggi» trovi i tempi delle singole operazioni sulla griglia iniziale."
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -79,16 +103,43 @@ class PerformanceDialog(QDialog):
         env = self._environment()
         self.txtEnvironment.setPlainText("\n".join(f"{k}: {v}" for k, v in env.items()))
         summary = self.service.summary()
-        rows = summary.get("operations", [])
+        operations = {row["operation"]: row for row in summary.get("operations", ())}
+        sampling = [operations.pop(name) for name in SAMPLING_PHASE_LABELS if name in operations]
+        phases = []
+        for operation in ECOLOGICAL_PHASE_LABELS:
+            if operation in operations:
+                phases.append(operations.pop(operation))
+                if operation == "ecologia_campionamento_e_punteggi":
+                    phases.extend(sampling)
+        rows = []
+        for operation, row in operations.items():
+            rows.append(row)
+            if operation == "calcolo_ecologico":
+                rows.extend(phases)
+        if "calcolo_ecologico" not in operations:
+            rows.extend(phases)
         self.table.setRowCount(len(rows))
         for row_idx, row in enumerate(rows):
+            operation = row["operation"]
+            phase_label = ECOLOGICAL_PHASE_LABELS.get(operation)
+            sampling_label = SAMPLING_PHASE_LABELS.get(operation)
+            if sampling_label:
+                label = f"        {sampling_label}"
+            elif phase_label:
+                label = f"    {phase_label}"
+            elif operation == "calcolo_ecologico":
+                label = "Calcolo ecologico"
+            else:
+                label = operation
             values = [
-                row.get("operation", ""), row.get("runs", 0), row.get("failures", 0),
+                label, row.get("runs", 0), row.get("failures", 0),
                 f"{row.get('mean_s', 0.0):.3f}", f"{row.get('min_s', 0.0):.3f}",
                 f"{row.get('max_s', 0.0):.3f}", f"{row.get('last_s', 0.0):.3f}",
             ]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
+                if col == 0 and sampling_label:
+                    item.setToolTip("Tempo accumulato sulla griglia iniziale e già compreso in «Campionamento e punteggi».")
                 if col > 0:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.table.setItem(row_idx, col, item)

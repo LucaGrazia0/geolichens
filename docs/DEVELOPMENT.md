@@ -1,9 +1,10 @@
-# GeoLichen 15.6.34 — sviluppo, verifiche e distribuzione
+# GeoLichen 15.6.37 — sviluppo, verifiche e distribuzione
 
 ## Versione di riferimento
 
 Il commit locale `ba40402` conserva la 15.6.30 precedente a queste modifiche.
-Lo ZIP `dist/geolichen-15.6.30.zip` resta disponibile, con il suo manifest.
+Per tornare alla versione precedente usa lo ZIP 15.6.34 conservato in `dist/`,
+con il suo manifest. I sorgenti 15.6.30 restano nella cronologia Git.
 I dati del progetto e le cache non fanno parte dei commit o delle distribuzioni.
 
 ## Controlli prima del commit
@@ -76,7 +77,7 @@ Fonti: [immagini ufficiali](https://github.com/qgis/qgis-docker),
 Usa il Python di QGIS:
 
 ```sh
-python -B tools/prepare_release.py --security-python /percorso/ambiente-sviluppo/bin/python --source-dir dist/geolichen-15.6.34-public-source
+python -B tools/prepare_release.py --security-python /percorso/ambiente-sviluppo/bin/python --source-dir dist/geolichen-15.6.37-public-source
 ```
 
 Usa per `--security-python` un ambiente separato con i requisiti di sviluppo,

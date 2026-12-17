@@ -42,6 +42,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
+        Handler.post_count = getattr(Handler, 'post_count', 0) + 1
         if self.path.startswith('/slow-overpass'):
             time.sleep(3)
             try:
@@ -54,8 +55,11 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         Handler.last_post = (body, self.headers.get('User-Agent', ''))
         valid = body.startswith(b'data=') and self.headers.get('User-Agent', '').startswith('GeoLichen/')
-        status = 429 if self.path.startswith('/rate-limit') else (200 if valid else 400)
+        status = (503 if self.path.startswith('/busy-overpass') else
+                  429 if self.path.startswith('/rate-limit') else (200 if valid else 400))
         self.send_response(status)
+        if status == 503:
+            self.send_header('Retry-After', '120')
         self.end_headers()
         elements = []
         if self.path.startswith('/trails'):
@@ -108,6 +112,8 @@ def main():
         QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, temporary)
         app = QgsApplication([], True, temporary)
         app.initQgis()
+        QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+        QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, temporary)
         spec = importlib.util.spec_from_file_location(
             "geolichen", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)]
         )
@@ -187,6 +193,25 @@ def main():
         worker.start()
         base = f"http://127.0.0.1:{server.server_port}"
         try:
+            from geolichen.services.tinitaly_dem_service import TinitalyDemService
+            binary = Path(temporary) / 'binary-response'
+            TinitalyDemService._download(base, binary, lambda: False)
+            assert json.loads(binary.read_text())['message'] == 'caffè'
+            try:
+                TinitalyDemService._download(base + '/error', binary, lambda: False)
+            except OSError:
+                pass
+            else:
+                raise AssertionError('Binary download accepted HTTP error')
+            started = time.monotonic()
+            try:
+                TinitalyDemService._download(base + '/slow', binary,
+                    lambda: time.monotonic() - started > 0.05)
+            except InterruptedError:
+                assert time.monotonic() - started < 0.35
+            else:
+                raise AssertionError('Binary download was not cancelled')
+            print('PASS: real QGIS binary HTTP success, rejection and cancellation')
             assert json.loads(fetch_text(base, timeout=2))["message"] == "caffè"
             fetch_text(base, timeout=2, headers={'User-Agent': 'GeoLichen/test'})
             assert Handler.last_get_agent == 'GeoLichen/test'
@@ -218,12 +243,23 @@ def main():
             assert payload is None and 'Tempo limite' in error, error
             assert time.monotonic() - started < 2.8, 'Overpass total deadline was not enforced'
             print('PASS: stalled Overpass POST aborted at total deadline without caching a response')
+            # Independent scenario: simulate the next action after its backoff.
+            from geolichen.services.overpass_transport import _busy_backoff
+            _busy_backoff.clear()
             # A queued response arriving after the old total deadline must now
             # succeed when given an independent network-wait budget.
             payload, error, _ = download_overpass('query', (base + '/slow-overpass',),
                                                   0.05, wait_timeout_s=4)
             assert payload == {'elements': []} and error is None, error
             print('PASS: queued Overpass response accepted beyond the query-runtime margin')
+            payload, error, _ = download_overpass('first area',
+                (base + '/busy-overpass', base + '/overpass'), 3)
+            assert payload == {'elements': []} and error is None, error
+            count = Handler.post_count
+            payload, error, _ = download_overpass('different area', (base + '/busy-overpass',), 3)
+            assert payload is None and 'Pausa progressiva' in error, error
+            assert Handler.post_count == count, 'Busy endpoint was queried again during backoff'
+            print('PASS: real QGIS HTTP 503, Retry-After and shared backoff avoid another POST')
             from geolichen.services.osm_trail_service import OsmTrailService
             from qgis.core import QgsGeometry, QgsPointXY
             buffer = QgsGeometry.fromPointXY(QgsPointXY(10.2, 46.05)).buffer(.001, 48)
@@ -235,6 +271,13 @@ def main():
             assert geometry.difference(buffer).isEmpty()
             assert trails.fetch(buffer).from_cache
             print('PASS: actual local HTTP trail download, exact buffer clipping, layer creation and cached reuse')
+            count = Handler.post_count
+            smaller = QgsGeometry.fromPointXY(QgsPointXY(10.2, 46.05)).buffer(.0002, 48)
+            covered = trails.fetch(smaller)
+            assert covered.success and covered.from_cache, covered.error
+            assert covered.layer.customProperty('geolichen/osm_cache_covering_area')
+            assert Handler.post_count == count, 'Full coverage cache should avoid any network request'
+            print('PASS: a different contained buffer reuses complete HTTP archive without another POST')
         finally:
             server.shutdown()
             server.server_close()

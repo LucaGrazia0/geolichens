@@ -1,6 +1,6 @@
-# Resoconto di sicurezza — GeoLichen 15.6.34
+# Resoconto di sicurezza — GeoLichen 15.6.37
 
-Data: 16 novembre 2026. Il controllo riguarda i sorgenti correnti ammessi nella
+Aggiornamento: 25 novembre 2026. Il controllo riguarda i sorgenti correnti ammessi nella
 distribuzione e la configurazione pubblica di sviluppo. Non è una certificazione,
 un penetration test, una scansione dei dataset privati o una verifica completa
 delle dipendenze/installazioni QGIS e della cronologia Git.
@@ -91,3 +91,55 @@ scientifica restano verifiche distinte.
 Fonti: [strumenti QGIS](https://plugins.qgis.org/docs/security-scanning/tools),
 [Bandit](https://bandit.readthedocs.io/en/latest/start.html),
 [detect-secrets](https://github.com/Yelp/detect-secrets).
+
+
+## Aggiornamento 15.6.35
+
+Le nuove verifiche locali controllano le pause Overpass condivise, il rispetto
+di `Retry-After` e la provenienza degli archivi con copertura del buffer.
+I metadati sono affiancati al file dati e ne verificano SHA-256, selezione,
+richiesta originale, endpoint e data; non contengono percorsi da seguire verso
+altri file. Coperture ignote o parziali e risposte alterate non vengono riutilizzate.
+I dati mantengono data e contenuto originali. Le connessioni mantengono TLS e
+le impostazioni QGIS; non vengono aggiunti server o tentativi automatici in ciclo.
+
+Il report `dist/security-15.6.35.json` contiene i conteggi e gli hash della
+revisione finale; la scansione preparatoria non ha segnalato MEDIUM, HIGH,
+errori o potenziali credenziali irrisolte. Gli avvisi LOW restano nel report.
+I conteggi della sezione 15.6.34 sopra sono storici. Per le prove di funzionamento
+correnti consulta [VERIFICATION](VERIFICATION.md). I dataset regionali/OSM
+alternativi non vengono scaricati né redistribuiti nello ZIP del plugin.
+
+
+## Aggiornamento 15.6.36
+
+Il banner OSM aggiunge soltanto testo e visibilità collegata alla casella
+dell’interfaccia. Non modifica impostazioni di rete, archivi o associazioni
+dei campi. Il report finale è `dist/security-15.6.36.json`; i risultati delle
+revisioni precedenti rimangono distinti.
+
+
+## Aggiornamento 15.6.37
+
+Il riconoscimento dei campi legge nomi, alias, tipi e al massimo 24 righe di
+attributi attraverso il provider QGIS; non invia questi valori a servizi
+esterni e non li inserisce nei log. Le associazioni sono proprietà del progetto,
+non modifiche alla tabella sorgente. I nomi sono mostrati come testo semplice.
+Il report finale corrente è `dist/security-15.6.37.json`.
+
+
+## Acquisizione fitoclimatica 15.6.43
+
+Il WFS pubblico PCN reindirizza obbligatoriamente HTTPS verso HTTP. Il plugin usa esplicitamente quel solo endpoint ufficiale HTTP; non accetta URL arbitrari, non aggiunge eccezioni SSL, e invia soltanto l’estensione geografica. Gli attributi dei record e della specie non sono trasmessi. Questo servizio non offre la garanzia di autenticità del trasporto HTTPS; checksum e metadati proteggono il riuso locale, non autenticano il server HTTP.
+
+Le risposte sono limitate a 50 MB e 60 s per richiesta, con annullamento. La completezza è verificata confrontando il conteggio WFS con i poligoni ricevuti. La lettura GML2 non risolve schemi remoti, limita il numero di vertici e accetta solo il CRS previsto. DTD e dichiarazioni di entità sono rifiutate prima del parsing, insieme a NUL/UTF-16 e codifiche non ASCII-compatibili; sono ammessi UTF-8, ISO-8859-1 (usato dalla fonte) e ASCII. Una sola annotazione B314 sulla chiamata ElementTree documenta questi controlli; le relative prove coprono DTD, entità, codifiche alternative e XML malformato. Gli errori WFS sono redatti perché il fornitore può includervi dettagli di connessione interni.
+
+
+## Pulizia cache 15.6.44
+
+Il servizio di pulizia usa una lista chiusa di cartelle e nomi dei file nel profilo QGIS corrente; non accetta un percorso da cancellare inserito dall’utente e non elimina cartelle ricorsivamente. Rifiuta symlink/junction e percorsi non previsti, confronta identità/dimensione/data del file con l’anteprima e rivaluta le protezioni prima di cancellare. I file del progetto corrente e i percorsi manuali salvati sono protetti insieme ai relativi metadati; si considerano anche dipendenze VRT. DEM e carte automatici richiedono un’adesione separata nella finestra. Durante download o analisi la pulizia non viene avviata; chiudere il plugin annulla la finestra in attesa. La pulizia non altera le pause o i limiti dei servizi online, non tocca archivi confermati/indici/snapshot e non viene eseguita all’installazione.
+
+
+## Area di interesse e worker Overpass 15.6.45
+
+I client online per layer sono accessibili dalla preparazione esplicita dell’area; le analisi richiedono dati già pronti e non avviano nuove acquisizioni per ogni buffer. La copertura e la firma dell’area, la sessione e l’identità del layer vengono verificate. I vettori sono materializzati in memoria e i file raster temporanei sono copie indipendenti dalla cache. Ricaricare il plugin non elimina i file del progetto attivo. Il worker esegue soltanto HTTP/JSON; geometrie, layer e controlli QGIS rimangono nel thread principale. Annullamento e watchdog sono separati, gli errori OperationCanceled non sono scambiati per successo e non si modificano timeout globali, TLS o proxy. Le impostazioni e le provenienze dei servizi restano quelle documentate; nessun record o specie viene aggiunto alle richieste di download dei layer.

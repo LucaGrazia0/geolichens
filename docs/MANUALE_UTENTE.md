@@ -1,7 +1,9 @@
 # GeoLichen - Manuale utente
 
-**Versione del plugin:** 15.6.34  
-**Edizione del manuale:** 2.1 - 16 novembre 2026  
+**Versione del plugin:** 15.6.71
+
+**Edizione del manuale:** 2.3 - 1 dicembre 2026
+
 **Autore del plugin:** Luca Grazia
 
 Guida operativa alla versione attuale: ricerca Photon/OpenStreetMap senza API key,
@@ -47,7 +49,7 @@ L'interfaccia è in italiano. Descrizioni di località, regole e profili sono pe
 ## 2. Installazione e trasferimento su Windows
 ### Installare da ZIP
 
-1. Procurati il pacchetto `geolichen-15.6.34.zip` della distribuzione.
+1. Procurati il pacchetto `geolichen-15.6.37.zip` della distribuzione.
 2. Apri QGIS e scegli **Plugins > Gestisci ed Installa Plugin > Installa da ZIP**. Nelle interfacce inglesi: **Plugins > Manage and Install Plugins > Install from ZIP**.
 3. Seleziona lo ZIP senza decomprimerlo e premi **Installa plugin**.
 4. Verifica che GeoLichen sia abilitato nella scheda dei plugin installati.
@@ -59,7 +61,7 @@ Il pacchetto deve contenere una sola cartella principale `geolichen`, con `metad
 
 Trasferisci lo stesso ZIP sul PC e ripeti la procedura nella versione QGIS da verificare. Per il plugin non sono previsti pacchetti Python aggiuntivi da installare con pip. Se mancano NumPy o GDAL, verifica l'installazione QGIS.
 
-Trasferisci separatamente tabella dei record, layer ambientali, DEM e progetto QGIS. Un progetto che punta a percorsi del Mac può richiedere la riconnessione alle sorgenti sul PC. Controlla il servizio Photon configurato, le associazioni dei campi, i layer selezionati e la priorità dei DEM. Salva le associazioni dei campi nel progetto QGIS; le cache e le località archiviate appartengono al profilo del computer e non viaggiano nello ZIP.
+Trasferisci separatamente tabella dei record, layer ambientali, DEM e progetto QGIS. Un progetto che punta a percorsi del Mac può richiedere la riconnessione alle sorgenti sul PC. Controlla l’area di ricerca, le associazioni dei campi, i layer selezionati e la priorità dei DEM. Salva le associazioni dei campi nel progetto QGIS; le cache e le località archiviate appartengono al profilo del computer e non viaggiano nello ZIP.
 
 ### Aggiornare
 
@@ -76,16 +78,12 @@ mouse sul pulsante e scompaiono spostandolo.
 
 - **Photon/OpenStreetMap** cerca i nomi delle località e propone i riferimenti.
   Il servizio predefinito è `https://photon.komoot.io/api/`; non serve un account.
-- **Overpass/OpenStreetMap** scarica i percorsi nell'area del buffer. La mappa di
+- **Overpass/OpenStreetMap** scarica i percorsi nell’area di interesse. La mappa di
   sfondo è separata: vedere un sentiero sullo sfondo non prova che il download
   vettoriale sia riuscito. I percorsi possono mancare o essere incompleti in OSM.
 - **ITALIC** fornisce i profili dei taxa. Non è un servizio di ricerca località.
 
-Nel campo del servizio Photon puoi configurare un endpoint compatibile privato
-per un uso intensivo. Il servizio pubblico non garantisce disponibilità; non
-rilanciare ripetutamente la stessa analisi quando segnala problemi.
-GeoLichen non usa MapTiler per queste operazioni: eventuali mappe MapTiler già
-presenti nel progetto restano layer indipendenti scelti dall'utente.
+Il servizio pubblico Photon può essere temporaneamente indisponibile. Il pannello segnala gli errori di connessione. Le mappe di sfondo del progetto restano indipendenti dalla ricerca del toponimo.
 
 ### A cosa serve l'area di ricerca
 
@@ -93,7 +91,10 @@ Seleziona l'area geografica appropriata. L'area iniziale è **Lombardia**; sono 
 
 - **Limita la ricerca all'area selezionata** restringe la ricerca geografica.
 - **Espandi automaticamente se nessun risultato plausibile** permette di allargare la ricerca quando necessario.
-- **Personalizzata** abilita una BBox in WGS84 nell'ordine `xmin,ymin,xmax,ymax`: longitudine minima, latitudine minima, longitudine massima, latitudine massima. Usa il punto decimale e la virgola come separatore dei quattro valori.
+- **Personalizzata** permette di disegnare un rettangolo sulla mappa oppure di indicarlo in WGS84 nell’ordine `xmin,ymin,xmax,ymax`. Usa il punto decimale.
+- **Da layer poligonale** restringe i risultati ai poligoni selezionati o, con selezione vuota, a tutto il layer. L’espansione automatica è disattivata in questa modalità.
+
+**Confini comunali** è un layer facoltativo. Con **Campo nome comune** indichi la colonna con cui cercare il comune del cartellino. GeoLichen usa il confine trovato per valutare la posizione delle località candidate. Il buffer conserva la sua geometria.
 
 L'area geografica della configurazione orienta la ricerca del toponimo; non è il buffer specifico del singolo record. Restringere l'area aiuta a distinguere località omonime e a non cercare inutilmente lontano dal contesto noto.
 
@@ -176,12 +177,12 @@ Per un progetto in Lombardia parti dal **Geoportale della Lombardia**, sezione c
 
 | Dato | Fonte e termini di ricerca | Campo da verificare |
 | --- | --- | --- |
-| Geologia | Geoportale: Carta geologica 1:250.000 o fogli CARG; ISPRA CARG-GATE per disponibilità e copertura | Descrizione litologica; esempi riconosciuti: LITOLOGIA, DESCRIZIONE, LITHOLOGY, GRUPPO_LITO |
+| Geologia | Carta geolitologica del Geoportale nazionale tramite GeoLichen. Per fonti locali, carta geologica regionale o fogli CARG | `descrizione` per la Carta geolitologica dell’area. Per i layer locali verifica il campo litologico, per esempio `LITOLOGIA` o `LITHOLOGY` |
 | Suolo | ERSAF e Geoportale: Basi Informative dei Suoli, carte 1:50.000/1:250.000 secondo copertura | pH misurato/classe di reazione; esempi: ph, ph_h2o, reazione. Un ID di unità non è un pH |
 | Alberi/bosco | Regione Lombardia: Carta forestale (perimetro del bosco) e tipi forestali | Descrizione del tipo forestale o specie; esempi generici: tipo, nome, descrizione |
-| Accessibilità | Geoportale: Catasto sentieri della Rete Escursionistica Lombarda (REL); altre reti ufficiali disponibili; OSM tramite il plugin | Geometrie di percorsi pertinenti; nel box Accessibilità si selezionano i layer, senza una scelta obbligatoria del campo |
+| Accessibilità | Geoportale: Catasto sentieri della Rete Escursionistica Lombarda (REL); altre reti ufficiali disponibili; OSM tramite il plugin | Geometrie di percorsi pertinenti; GeoLichen può scaricare i sentieri OSM con il buffer o per un’area di interesse |
 | Quote | Geoportale: DTM 5 m/20 m o altro DTM/DEM documentato per l'area | Raster con banda altimetrica; non una ortofoto o una tavola a colori |
-| Fasce vegetazionali | Cartografia vegetazionale documentata; la Carta fitoclimatica d'Italia nel catalogo RNDT è una fonte da valutare, non una conversione automatica in fasce | Campo con significato della fascia, per esempio vegetation_belt o una descrizione decodificata |
+| Fasce vegetazionali | Carta fitoclimatica d’Italia da servizio MASE o GeoPackage locale | Campi riconosciuti automaticamente `d_macrocli`, `d_macrocl1`, `d_macrocl2` |
 
 ### Collegamenti di partenza
 
@@ -201,7 +202,7 @@ Carica prima i tuoi dati nel progetto, poi scegli layer e campi nei box di confi
 1. Carica il layer e controlla CRS, copertura e legenda.
 2. Nel box corrispondente scegli il layer appena controllato.
 3. Scegli il campo descrittivo o numerico pertinente, usando i criteri del capitolo 6.
-4. Per Accessibilità seleziona i layer utili; per i DEM spunta e ordina i raster.
+4. Per i DEM spunta e ordina i raster. Per i sentieri OSM scegli se prepararli con il buffer o per l’area di interesse.
 5. Esegui una prova e leggi la diagnostica: la presenza nella lista non garantisce un confronto valido.
 
 ### Litologia e acidità
@@ -216,7 +217,7 @@ Per il suolo sono gestiti valori pH e classi testuali riconosciute, anche in ing
 
 Ordina i DEM dall'alto in base alla priorità desiderata. In mancanza di un campione valido il sistema può cercare nei DEM successivi; se nessuno fornisce un valore, la quota resta non disponibile.
 
-**Usa dati sentieristici OpenStreetMap** integra dati richiesti tramite Overpass, fra cui path, track e footway. Non sono automaticamente dati ufficiali di un ente sentieristico. **Mostra layer OSM scaricato** ne controlla la visualizzazione. Layer locali e OSM possono avere coperture e qualità diverse.
+**Usa i sentieri OSM nell’analisi** integra dati richiesti tramite Overpass, fra cui `path`, `track` e `footway`. Scegli **Scarica con il buffer** per preparare i dati alla creazione del buffer o **Scarica per un’area di interesse** per riusarli lungo una serie di analisi. **Mostra layer OSM scaricato** controlla la visualizzazione. Il pannello di georeferenziazione indica la copertura del buffer. Se il download fallisce, **Stampa errore…** mostra il dettaglio. [Modalità dei sentieri OSM](AREA_INTERESSE.md#sentieri-osm).
 
 
 ### Decodifica e qualità dei campi
@@ -227,7 +228,7 @@ Apri la tabella attributi e leggi alcuni valori. Se trovi solo codici, usa la le
 
 Una carta dei suoli può non esporre un pH puntuale né coprire l'intera area: non va sostituito con il numero dell'unità pedologica. Per il pH documenta metodo analitico e orizzonte del suolo quando noti. Un tipo forestale non identifica necessariamente la forofita del campione.
 
-**DUSAF** descrive uso/copertura del suolo: non è di per sé una carta di pH o di fasce altitudinali. Il pannello non presenta un ingresso universale DUSAF/habitat. Non selezionarlo al posto di una fascia vegetazionale senza una trasformazione documentata e coerente con il campo richiesto.
+**DUSAF** descrive uso/copertura del suolo: non è di per sé una carta di pH o di fasce altitudinali. Il pannello non presenta un ingresso universale DUSAF/habitat.
 
 La scala della fonte limita il dettaglio informativo: una griglia da 10 m non rende una carta 1:250.000 precisa a 10 m. I layer devono contenere dati interrogabili e CRS corretti, non solo essere visibili sulla mappa.
 
@@ -327,8 +328,8 @@ La scelta guidata prevede quindi un controllo umano della località, dell'area e
 
 ### Percorso step by step
 
-1. Parti da un'area di ricerca valida per la riga corrente e premi **Analisi ecologica step by step**.
-2. Attendi la generazione e la valutazione della griglia.
+1. Seleziona una riga e premi **Analisi ecologica step by step**. Se serve un buffer, il plugin apre la ricerca della località. Scegli la proposta corretta e premi **Crea buffer**. Se annulli, puoi definire un buffer con gli strumenti manuali.
+2. Attendi la generazione e la valutazione della griglia. Il plugin riusa l'eventuale buffer già definito per la riga, anche manuale.
 3. Nella finestra **Scelta del punto ecologico**, premi **Avanti** per scegliere sulla mappa oppure **Cancel** per interrompere senza confermare un punto.
 4. Clicca vicino al candidato desiderato. Il cursore si aggancia a un punto già calcolato; non crea un campione arbitrario nel punto del clic. Per consentire la scelta, i candidati sono mostrati anche se avevi selezionato solo la superficie.
 5. Leggi **Vuoi usare questo punto di rank ...?**, con GSS e distanza dal clic.
@@ -336,6 +337,8 @@ La scelta guidata prevede quindi un controllo umano della località, dell'area e
 7. Controlla e conferma i valori nella finestra candidato, come descritto nel capitolo 12.
 
 **Sì nel riepilogo del rank non salva ancora il punto:** apre la finestra candidato. È **Usa questo candidato** nella finestra successiva a confermare la scrittura.
+
+Nel dettaglio ambientale, **Substrato del cartellino** mostra il valore registrato, per esempio «Suolo». La riga **Substrato del candidato (GIS)** indica se i layer ambientali permettono un confronto nel punto scelto. Quando manca un dato confrontabile, la componente conserva il contributo neutro.
 
 Riprova non ripete il ranking. Durante la scelta del candidato, **Esc** e **clic destro** interrompono la cattura senza scrivere dati; questa funzione del clic destro è diversa dal termine del disegno di una linea manuale.
 
@@ -502,7 +505,7 @@ Riusa il punto solo quando hai motivi documentati per attribuire ai record la st
 
 ### B. Definisci l'area
 
-5. Scegli Lombardia, verifica il servizio Photon e seleziona soltanto DEMO-001.
+5. Scegli Lombardia come area di ricerca e seleziona soltanto DEMO-001.
 6. Premi **Ricerca della località**. Se compaiono più proposte, confrontale con il cartellino e conferma quella pertinente; non scegliere in base al solo ordine della lista.
 7. Osserva il buffer. Se l'area automatica è poco adatta e hai un riferimento migliore, usa il punto manuale con raggio 250 m. Per un cerchio di tale raggio il riepilogo sarà circa 19,6 ha e il passo base 10 m; eventuali filtri e raffinamenti influenzano poi i candidati validi.
 
@@ -629,7 +632,7 @@ Cache e snapshot ITALIC sono conservati nel profilo QGIS, nella sottocartella Ge
 - [GDAL: opzioni di esportazione CSV](https://gdal.org/en/stable/drivers/vector/csv.html).
 
 
-Questo manuale è stato confrontato con interfaccia, controller e servizi della versione 15.6.34. Per i dettagli implementativi: `services/scoring_model.py`, `services/model_uncertainty_service.py`, `services/model_confidence_service.py`, `services/solution_stability_service.py`, `services/confirmation_fields_service.py` e `controllers/plugin_controller.py`.
+Questo manuale è stato confrontato con interfaccia, controller e servizi della versione 15.6.37. Per i dettagli implementativi: `services/scoring_model.py`, `services/model_uncertainty_service.py`, `services/model_confidence_service.py`, `services/solution_stability_service.py`, `services/confirmation_fields_service.py` e `controllers/plugin_controller.py`.
 
 - [Sorgenti e README GeoLichen](https://github.com/LucaGrazia0/geolichens).
 - [Segnalazione problemi](https://github.com/LucaGrazia0/geolichens/issues): indica versione QGIS, sistema operativo, versione GeoLichen, azione e messaggio di errore; evita di pubblicare chiavi API o dati riservati.
@@ -670,29 +673,19 @@ quota/DEM e campi ambientali. Non interpretare l'assenza di candidati come prova
 che la specie sia assente nella zona.
 
 
-### Overpass indisponibile e tempi dell'analisi — 15.6.33
+### Overpass indisponibile e tempi dell'analisi
 
 Un HTTP 502 indica una richiesta fallita sul lato del servizio; non prova che
 non esistano sentieri. Il pulsante di analisi comprende anche il download OSM:
-la finestra **Performance e robustezza** ora distingue `download_sentieri_osm`
+la finestra **Performance e robustezza** distingue `download_sentieri_osm`
 e `calcolo_ecologico`, con durata e stato. Anche i tentativi falliti sono misurati.
 
-La risposta completa della stessa richiesta viene riutilizzata per 24 ore senza
-rete. Dopo un errore online, il plugin può recuperare l'archivio della richiesta
-identica fino a 30 giorni, mostrando l'età e «non aggiornato». Il ritaglio segue
-sempre il buffer corrente. Questa risposta non diventa una nuova acquisizione:
-il file conserva la sua data e non viene rinnovato artificialmente. Risposte
-parziali, archivio troppo vecchio e dati di altre aree non vengono usati.
-
-Dopo un download fallito, una ripetizione sulla stessa area entro 60 secondi
-non rilancia altre richieste; la presenza di una cache fresca ha comunque priorità.
-Al termine di tale pausa è possibile un nuovo tentativo. La prima richiesta può
-ancora attendere i timeout dei due server. Se non esiste un archivio utilizzabile,
-il problema resta segnalato e non vengono inventati sentieri. Puoi selezionare
-un tuo layer sentieristico in **Accessibilità**; verifica provenienza e copertura.
-Usare dati archiviati può cambiare lo score rispetto all'assenza di accessibilità,
-perché cambia l'evidenza disponibile, non la formula del modello.
-
+La cache fresca evita la rete per 24 ore. Dopo un errore può essere recuperato
+un archivio completo fino a 30 giorni, mostrando età e avviso «non aggiornato».
+Dalla 15.6.35 la copertura può includere anche buffer diversi ed è verificata
+attraverso i metadati della richiesta originale. Pause progressive condivise
+riducono nuovi tentativi durante il disservizio: il comportamento corrente,
+i limiti e le alternative locali sono descritti nella sezione 25.
 
 ## 24. Sicurezza e stato della distribuzione — 15.6.34
 
@@ -712,3 +705,173 @@ prove locali macOS/QGIS 3.44 sono distinte dalle verifiche ancora necessarie su
 Windows e nell'uso interattivo completo di QGIS 4. Le vecchie note 15.6.x sono
 storiche: per lo stato corrente usa questa guida, il documento di compatibilità
 e il [resoconto di sicurezza](SECURITY_REVIEW.md). Il PDF 15.6.18 non è aggiornato.
+
+
+## 25. Sentieri archivi con copertura e pause progressive
+
+### Cosa cambia nella 15.6.35
+
+Dopo un HTTP 502, 503, 504 o un timeout, il server interessato viene messo in
+pausa per 60, 120, 240, 480 e infine 900 secondi se i tentativi successivi
+continuano a fallire. Una risposta completa riuscita azzera la progressione
+per quel server. Un eventuale `Retry-After` più lungo viene rispettato.
+La pausa è condivisa tra aree e strumenti Overpass nella stessa sessione QGIS:
+cambiare record o buffer non la aggira. Non parte un ciclo automatico di
+richieste e il pannello non resta bloccato in attesa della fine della pausa.
+Un nuovo tentativo avviene alla successiva analisi richiesta dall'utente,
+quando il server è nuovamente disponibile per il tentativo. Le pause in memoria
+si azzerano chiudendo QGIS; gli archivi su disco restano disponibili.
+
+I rifiuti 406 e 429 continuano a interrompere il flusso, senza passare subito
+ad altri server. Per gli errori temporanei rimane l'alternativa già configurata;
+non vengono aggiunti altri server pubblici. La prima analisi senza dati locali
+può ancora attendere fino a 60 secondi per ciascuno dei due server.
+
+La cache fresca, valida 24 ore, viene cercata prima della rete. Può essere
+riutilizzata anche per un buffer diverso, purché un singolo archivio copra
+interamente il rettangolo richiesto, incluso il margine di ricerca. La copertura
+è registrata dalla richiesta originale, insieme a selezione dei percorsi,
+server, data e impronta SHA-256 del file. Non viene dedotta dall'estensione
+visiva dei sentieri e non vengono unite aree parziali per dichiarare una
+copertura completa. Ogni utilizzo ritaglia di nuovo le linee sul buffer corrente.
+
+Dopo un errore online può essere recuperato un archivio completo fino a
+30 giorni, con età e avviso «non aggiornato». Copertura sconosciuta, risposta
+parziale, impronta incoerente e dati troppo vecchi vengono scartati. Il recupero
+non riscrive il file dati, non ne rinnova la data e non crea una falsa nuova
+acquisizione per il buffer più piccolo. I vecchi archivi senza metadati di
+copertura restano utilizzabili per la richiesta identica; acquisiscono tali
+metadati quando quella richiesta viene effettivamente riconosciuta e riutilizzata.
+
+Queste modifiche riducono richieste ripetute e attese durante un disservizio.
+Una zona mai scaricata richiede ancora un servizio disponibile oppure un layer
+locale. Le formule ecologiche e delle incertezze restano uguali; usare sentieri
+che prima mancavano può cambiare i risultati perché cambia il dato disponibile.
+
+### Alternative per analisi ripetute in Lombardia
+
+| Possibilità | Uso in GeoLichen e limite |
+| --- | --- |
+| Catasto sentieri REL di Regione Lombardia | Scarica i vettori dal Geoportale/ERSAF e carica il livello lineare `sen_perc`, o `sen_trt` quando disponibile. Rappresenta la rete accatastata; verifica copertura, aggiornamento e attribuzione. |
+| Estratti OSM Geofabrik | Scarica Nord-Ovest, seleziona i percorsi e ritaglia sulla Lombardia; conserva il risultato in GeoPackage con indice spaziale. L'estratto completo comprende anche altri territori e dati: non occorre distribuirlo interamente nel plugin. |
+| Overpass proprio o gestito | Consente di controllare capacità e aggiornamenti; richiede gestione tecnica o un servizio dedicato. Non basta aggiungere server pubblici a rotazione. |
+| Tile vettoriali | Possono essere una futura integrazione, ma schema, generalizzazione, tag disponibili e termini del fornitore vanno verificati. Le immagini raster della mappa non sono geometrie sentieristiche. |
+
+Le reti sentieristiche locali possono essere visualizzate nel progetto QGIS. Per il calcolo GeoLichen usa il layer OSM dell’area preparata.
+
+Fonti consultate il 20 novembre 2026:
+[ERSAF e download REL](https://www.ersaf.lombardia.it/montagna/rete-escursionistica-della-lombardia/),
+[metadati REL Regione Lombardia](https://www.geoportale.regione.lombardia.it/en/metadati?_detailSheetMetadata_WAR_gptmetadataportlet_identifier=r_lombar%3Aa8032344-010a-4033-b4b4-5b71b65b0708&_jsfBridgeRedirect=true&p_p_id=detailSheetMetadata_WAR_gptmetadataportlet&p_p_lifecycle=0&p_p_mode=view&p_p_state=normal),
+[Geofabrik Nord-Ovest](https://download.geofabrik.de/europe/italy/nord-ovest.html),
+[risorse e limiti Overpass](https://dev.overpass-api.de/overpass-doc/en/preface/commons.html),
+[condizioni dei tile vettoriali OSMF](https://operations.osmfoundation.org/policies/vector/).
+
+
+## 26. Riconoscimento e conferma dei campi ambientali
+
+Scegli il layer in **Geologia / Litologia**, **Suolo / Acidità** o **Alberi / Boschi**.
+GeoLichen propone il campo usando un dizionario
+integrato di nomi italiani/inglesi e gli alias QGIS. Controlla il tipo del campo
+e legge al massimo 24 righe, solo attributi, senza geometrie. Questa verifica
+limitata aiuta la configurazione e non valida tutti i dati del layer.
+
+| Box | Esempi di nomi riconosciuti |
+| --- | --- |
+| Geologia | GRUPPO_LITO, LITOLOGIA, LITHOLOGY, ROCK_TYPE, FORMAZIONE |
+| Suolo | PH, PH_H2O, PH_CaCl2, REAZIONE, SOIL_REACTION, ACIDITÀ |
+| Alberi/Boschi | TIP_RL, TIPO_FORESTALE, FOREST_TYPE, TREE_SPECIES, FOROFITA |
+
+Una corrispondenza unica e chiara viene selezionata automaticamente; il testo
+sotto il menu spiega il riconoscimento. Un nome specifico può essere riconosciuto
+anche se non ci sono valori disponibili: l'assenza dei valori viene segnalata.
+I nomi generici come «descrizione» richiedono conferma anche quando il campione
+contiene termini coerenti. Se ci sono più candidati, il campo rimane vuoto e
+compare **Da confermare** con i nomi proposti. Seleziona il campo dal menu per
+confermarlo: fino ad allora il layer non viene usato silenziosamente nell'analisi.
+Per escludere un layer facoltativo seleziona la voce vuota nel menu **Layer**.
+
+**pH in acqua e pH in CaCl₂ sono misure diverse:** se presenti entrambi,
+GeoLichen chiede quale utilizzare. Un numero nell'intervallo del pH, da solo,
+non rende un codice di unità pedologica un dato di acidità. Campi numerici non
+sono selezionati automaticamente come descrizioni litologiche, forestali o di
+fascia. Per codici o legende non riconosciute serve una scelta consapevole o una
+riclassificazione documentata; il dizionario non crea una legenda scientifica.
+
+Puoi cambiare la proposta automatica. La scelta manuale ha priorità e viene
+salvata nelle proprietà del layer all'interno del **progetto QGIS**. Il progetto
+ricorda anche il layer selezionato per ogni box, attraverso il suo identificatore,
+così due layer con lo stesso nome non si scambiano i campi. **Salva il progetto**
+per conservarli alla riapertura. Se trasferisci il progetto, mantieni accessibili
+anche i suoi dati: lo ZIP del plugin non contiene le tue associazioni o i layer.
+
+La selezione confermata viene rispettata anche nel calcolo: non viene sostituita
+con un diverso campo pH o con GRUPPO_LITO. Se il campo salvato viene eliminato,
+compare un avviso e serve una nuova scelta. Le formule degli score e delle
+incertezze restano uguali; cambiare il campo effettivamente usato può cambiare
+l'evidenza e quindi i risultati. Dopo una modifica della configurazione riesegui
+l'analisi prima di confermare nuovi punti.
+
+
+### Riconoscere il candidato di rank 1
+
+Il punto di rank 1 è rappresentato da una **stella dorata più grande**, con
+bordo scuro e alone chiaro. Viene disegnato sopra gli altri candidati per
+rimanere riconoscibile nei gruppi densi. I rank 2–10, 11–50 e successivi
+mantengono i simboli circolari delle rispettive classi.
+
+La dimensione della stella è grafica: non rappresenta un raggio di incertezza
+e non cambia griglia o punteggi. Identifica il candidato classificato al primo
+posto, non una conferma automatica: nel percorso guidato puoi scegliere un
+altro punto. Il simbolo è visibile quando il layer dei punti candidati è attivo;
+la scelta di visualizzazione della Suitability Surface rimane invariata.
+
+
+## 27. DEM TINItaly automatico e DEM locali
+
+Nel menu DEM scegli **DEM locali già caricati**, **TINItaly automatico al buffer** oppure **TINItaly locale già conservato**. Un nuovo profilo propone la modalità automatica. GeoLichen conserva le preferenze esistenti.
+
+In modalità automatica, quando crei il buffer GeoLichen verifica l’archivio e scarica i GeoTIFF delle tessere ufficiali INGV mancanti. Se il buffer attraversa un confine, usa insieme le tessere necessarie. L’archivio rimane nel profilo QGIS dopo la chiusura e può coprire più record.
+
+Per usare una tessera conservata altrove, premi **Seleziona TINItaly locale già conservato…** e apri il GeoTIFF. GeoLichen verifica che il file copra il buffer. **Annulla** interrompe un download in corso.
+
+I DEM locali selezionati mantengono la priorità e TINItaly integra i dati. Un errore del servizio non viene sostituito silenziosamente con quote da immagini WMS. Per continuare soltanto con i raster già disponibili scegli la modalità locale. Per struttura, limiti, licenza e rete consulta [TINItaly DEM](TINITALY_DEM.md).
+
+## 28. Dresel e riquadro DEM dopo la conferma
+
+Per i percorsi OSM seleziona la regione Dresel in Configurazione → Area di interesse e dati online. Per l’Italia usa Europa. [Servizio, copertura, licenze e riservatezza](DRESEL_OSM.md). Dalla 15.6.39 non si passa automaticamente ai due vecchi server pubblici: restano cache e pause, senza aggirare rifiuti. Le indicazioni sui due server nelle sezioni storiche descrivono le versioni precedenti.
+
+Dalla 15.6.40, i raster TINItaly del plugin sono nascosti già al caricamento e alla riapertura del progetto: il riquadro non copre la mappa, ma file, layer e campionamento restano utilizzabili. Nessun DEM locale dell’utente viene rimosso o nascosto. Annullamenti ed errori di scrittura non nascondono il raster.
+
+## 29. Copyright del codice e visibilità DEM
+
+Dalla 15.6.41 il codice originale GeoLichen riporta Copyright © 2026 Luca Grazia ed è disponibile con licenza MIT. La licenza non trasferisce a GeoLichen i diritti sui dati esterni (OSM, INGV, ITALIC e layer dell’utente), che conservano attribuzioni e condizioni proprie.
+
+Nella 15.6.40 i raster TINItaly del plugin sono nascosti già al caricamento e alla riapertura del progetto: non occorre attendere la conferma del punto. Il file e il layer sono conservati per campionare quote, pendenza ed esposizione; puoi attivare volontariamente la visibilità dal pannello Layer. I DEM locali dell’utente non vengono nascosti.
+
+## 30. Area di interesse comune per i dati online
+
+In **Configurazione → Area di interesse e dati online**, premi **Definisci area di interesse…**, disegna un rettangolo, seleziona sentieri e/o carta fitoclimatica, quindi premi **Scarica i layer nell’area**.
+
+GeoLichen carica i vettori in memoria e li riusa per i record della stessa area, anche con buffer manuali e corridoi. Amplia l’area di interesse se il buffer esce dalla copertura della carta fitoclimatica. Se mancano i sentieri OSM, l’analisi prosegue e indica quali dati di accessibilità ha potuto usare. I layer locali mantengono le proprie associazioni e priorità.
+
+I dati temporanei sopravvivono alla ricarica del plugin ma appartengono alla sessione del progetto: salvali esplicitamente con gli strumenti QGIS se vuoi conservarli. Alla riapertura di un progetto bisogna preparare nuovamente i dati temporanei oppure usare quelli esportati come locali. L’archivio automatico può rendere la nuova preparazione possibile senza rete, se ha copertura completa.
+
+[Istruzioni dell’area di interesse](AREA_INTERESSE.md) · [DEM](TINITALY_DEM.md).
+
+## 31. Carta fitoclimatica online e offline
+
+La carta si prepara nello stesso riquadro **Area di interesse e dati online**. Dopo il download viene attivata come **Carta dell’area (macroclima e termotipo)**. L’anteprima, il report e il campo `fitoclima` della griglia mostrano, per esempio, **Temperato · orotemperato**. Il macroclima proviene da `d_macrocli`. Per il termotipo il plugin legge `d_macrocl1` nel macroclima mediterraneo e `d_macrocl2` in quello temperato. Per le fasce puoi anche aprire il GeoPackage in **Fitoclima → Carta locale già conservata** oppure scegliere il layer già caricato nelle **Impostazioni avanzate layer**. [Istruzioni e corrispondenze ITALIC](FITOCLIMATICA.md).
+
+GeoLichen confronta il termotipo con le fasce altitudinali 1–6 del profilo ITALIC della specie. Mostra il risultato nell’anteprima, nel report e nella colonna `fit_italic`. Il confronto è indicativo e diagnostico. [Corrispondenze tra termotipi e fasce ITALIC](FITOCLIMATICA.md#confronto-con-italic).
+
+### Archivio ambientale locale
+
+Estrai il GeoPackage e conservalo nella cartella del progetto. In **Configurazione → Area di interesse e dati online**, premi **Usa archivio ambientale locale…**. Il progetto collega il fitoclima dell’Italia e i layer geologico e pedologico della Lombardia. GeoLichen imposta `LITOLOGIA` per la geologia e `PH_1M` per il suolo. `PH_1M` è il pH medio del primo metro. Salva il progetto per riaprire le stesse sorgenti. Se sposti il file e il progetto perde il collegamento, selezionalo di nuovo.
+
+## 32. Pulizia della cache
+
+In **Configurazione → Cache dei download**, premi **Svuota cache…**. La finestra mostra file e dimensione delle risposte Photon, OSM e ITALIC eliminabili. Premi **Annulla** per conservare tutto oppure **Svuota cache selezionata** per confermare.
+
+DEM e carte automatici non sono selezionati inizialmente: puoi includerli con **Includi DEM e carte automatici non in uso**. Restano esclusi i file del progetto corrente, anche nascosti o referenziati da un VRT, le aree conservate manualmente e i relativi metadati. I file nuovi o modificati dopo l’anteprima vengono conservati. La chiusura del plugin annulla una pulizia ancora in attesa; durante download o analisi non si avvia la pulizia.
+
+Il pulsante non elimina record, punti confermati, località confermate, indici/snapshot ITALIC, impostazioni, ZIP delle versioni o dati di lavoro. Le prossime ricerche potranno richiedere nuovi download e più tempo; svuotare la cache non rimuove le pause imposte dai server. [Dettagli della pulizia](CACHE.md).

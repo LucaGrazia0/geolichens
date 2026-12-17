@@ -36,10 +36,13 @@ class PerformanceService:
         item["duration_s"] = max(0.0, time.perf_counter() - item.pop("started"))
         item["status"] = str(status or "ok")
         item["details"] = dict(details or {})
+        self._append_record(item)
+        return item
+
+    def _append_record(self, item):
         self.records.append(item)
         if len(self.records) > self.max_records:
             self.records = self.records[-self.max_records:]
-        return item
 
     @contextmanager
     def measure(self, operation):
@@ -56,6 +59,60 @@ class PerformanceService:
             if details.get("success") is False:
                 status = "error"
             self.finish(token, status=status, details=details)
+
+    @contextmanager
+    def measure_phases(self):
+        """Record consecutive phases of one operation, including the failing phase."""
+        active = None
+
+        def advance(operation, *, details=None, status="ok"):
+            nonlocal active
+            if active is not None:
+                self.finish(active, status=status, details=details)
+            active = self.start(operation) if operation is not None else None
+
+        try:
+            yield advance
+        except Exception:
+            advance(None, status="error")
+            raise
+        finally:
+            advance(None)
+
+    @contextmanager
+    def measure_repeated(self, parent_operation):
+        """Store one subtotal per repeated operation, with its invocation count."""
+        totals = {}
+        started_at = datetime.now(timezone.utc).isoformat()
+
+        @contextmanager
+        def measure_call(operation):
+            start = time.perf_counter_ns()
+            failed = False
+            try:
+                yield
+            except Exception:
+                failed = True
+                raise
+            finally:
+                elapsed = time.perf_counter_ns() - start
+                subtotal = totals.setdefault(operation, [0, 0, 0])
+                subtotal[0] += elapsed
+                subtotal[1] += 1
+                subtotal[2] += failed
+
+        try:
+            yield measure_call
+        finally:
+            for operation, (elapsed, calls, failures) in totals.items():
+                self._append_record({
+                    "operation": operation,
+                    "started_at": started_at,
+                    "duration_s": elapsed / 1e9,
+                    "status": "error" if failures else "ok",
+                    "context": {"parent_operation": parent_operation},
+                    "details": {"chiamate": calls, "errori_chiamate": failures},
+                })
 
     def clear(self):
         self.records = []

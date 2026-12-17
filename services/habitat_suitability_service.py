@@ -1,8 +1,11 @@
+import json
 import math
 import re
 import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass, asdict
 from pathlib import Path
+from .fitoclimate_service import FitoclimateService
 from .lithology_classifier_service import LithologyClassifierService
 
 from ._shared_geo_utils import (
@@ -15,6 +18,7 @@ from qgis.core import (
     QgsCoordinateTransform,
     QgsFeature,
     QgsFeatureRequest,
+    QgsVariantUtils,
     QgsField,
     QgsGeometry,
     QgsPointXY,
@@ -29,6 +33,7 @@ from qgis.core import (
     QgsColorRampShader,
     QgsRasterShader,
     QgsMarkerSymbol,
+    QgsSimpleMarkerSymbolLayer,
     QgsRuleBasedRenderer,
 )
 
@@ -52,6 +57,7 @@ from .tree_service import TreeService
 from .accessibility_engine import AccessibilityEngine
 from .scoring_model import ScoringModel
 from .context_engine import ContextEngine
+from .substrate_resolution_service import SubstrateResolutionService
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,7 @@ class EcologicalContext:
     italic_profile: object = None
     layer_decision: object = None
     primary_pipeline: str = "generic"
+    wood_condition: str = ""
     record_substrate: object = None
     record_habitat: object = None
     record_notes: object = None
@@ -125,6 +132,7 @@ class HabitatSuitabilityService:
         trail_layers=None,
         vegetation_belt_layer=None,
         vegetation_belt_field=None,
+        fitoclimate_layer=None,
         dem_layer=None,
         dem_layers=None,
         dem_band=1,
@@ -142,7 +150,17 @@ class HabitatSuitabilityService:
         _ranking_center=None,
         _adaptive_refinement=True,
         _compute_uncertainty=True,
+        _prepared_trails=None,
+        _advance_phase=None,
+        _measure_sample=nullcontext,
+        deadwood_layer=None,
+        _checkpoint=None,
     ):
+        def phase(operation, **completed):
+            if _advance_phase is not None:
+                _advance_phase(operation, **completed)
+
+        phase("ecologia_griglia")
         if buffer_geom is None or buffer_geom.isEmpty():
             raise ValueError("Buffer assente o vuoto")
 
@@ -179,24 +197,34 @@ class HabitatSuitabilityService:
         self._current_context = context
         self._current_context_point = context_point if context_point is not None else center
         ecological_context = self._build_ecological_context(profile)
+        forest_distance_source = self._forest_distance_source(profile, ecological_context)
         constraints_for_run = self.ecology_engine.compute_constraints(profile)
         forest_geometry_cache = {}
 
-        # v1.7.1: indice/cache sentieri preparato una sola volta.
-        if trail_layers is None:
-            trail_layers = []
-        try:
-            if trail_layer is not None and trail_layer not in trail_layers:
-                trail_layers = [trail_layer] + list(trail_layers)
-        except Exception:
-            pass
-        trail_context = self._prepare_trail_context(trail_layer, buffer_geom)
-        access_contexts = self._prepare_accessibility_contexts_v293(trail_layers, buffer_geom)
+        phase("ecologia_indice_sentieri", details={"punti_griglia": len(points), "passo_m": grid_step_m})
+        if _prepared_trails is None:
+            if trail_layers is None:
+                trail_layers = []
+            try:
+                if trail_layer is not None and trail_layer not in trail_layers:
+                    trail_layers = [trail_layer] + list(trail_layers)
+            except Exception:
+                pass
+            # The refinement passes use the same buffer and input trail layers.
+            trail_context = self._prepare_trail_context(trail_layer, buffer_geom)
+            access_contexts = self._prepare_accessibility_contexts_v293(trail_layers, buffer_geom)
+            _prepared_trails = trail_context, access_contexts
+        else:
+            trail_context, access_contexts = _prepared_trails
 
+        phase("ecologia_campionamento_e_punteggi",
+              details={"elementi_indicizzati": sum(ctx.get("count", 0) for ctx in access_contexts)})
         features_data = []
         excluded_by_altitude = 0
         excluded_by_vegetation_belt = 0
         for idx, pt in enumerate(points, start=1):
+            if _checkpoint is not None and idx % 32 == 1:
+                _checkpoint()
             env = self._build_env_for_point(
                 pt,
                 geology_layer=geology_layer,
@@ -210,11 +238,14 @@ class HabitatSuitabilityService:
                 access_contexts=access_contexts,
                 vegetation_belt_layer=vegetation_belt_layer,
                 vegetation_belt_field=vegetation_belt_field,
+                fitoclimate_layer=fitoclimate_layer,
                 dem_layer=dem_layer,
                 dem_layers=dem_layers,
                 dem_band=dem_band,
                 _altitude_profile=profile,
                 _forest_geometry_cache=forest_geometry_cache,
+                _forest_distance_source=forest_distance_source,
+                _measure_sample=_measure_sample,
             )
             if env.pop("_excluded_by_record_altitude", False):
                 excluded_by_altitude += 1
@@ -239,11 +270,15 @@ class HabitatSuitabilityService:
             except Exception:
                 pass
             env = self._apply_tree_match_proxy(env, profile)
-            # GeoLichen 2.3 Stable: distanza bosco con profilo disponibile.
-            try:
-                env["forest_dist_score"] = max(0.0, float(self._forest_distance_score(profile, env.get("forest_dist_m")) or 0.0))
-            except Exception:
-                env["forest_dist_score"] = 0.0
+            env["forest_dist_score"] = self._forest_distance_score(env.get("forest_dist_m"))
+            if ecological_context.wood_condition == "deadwood":
+                # Forest cover remains an indirect observation. Do not add a
+                # second forest bonus as though it verified the substrate.
+                env["forest_dist_score"] = env["tree_match_score"] = 0.0
+                if deadwood_layer is not None:
+                    with _measure_sample("campionamento_legno_morto"):
+                        if self._feature_at_point(deadwood_layer, pt) is not None:
+                            env["deadwood_source"] = deadwood_layer.name()
             env = self._apply_record_aspect_preference(env, profile)
 
             altitude_decision = self._altitude_prefilter_decision(env, profile)
@@ -288,7 +323,8 @@ class HabitatSuitabilityService:
             env["terrain_reason"] = terrain_decision.get("reason")
             # GeoLichen 2.9.1: la pendenza non elimina più candidati.
             # Eventuali pendenze elevate vengono gestite solo come penalità di ranking.
-            score_result = self.ecology_engine.compute_score(profile, env, constraints=constraints_for_run)
+            with _measure_sample("campionamento_score_ecologico"):
+                score_result = self.ecology_engine.compute_score(profile, env, constraints=constraints_for_run)
             env["ecological_score"] = score_result.get("ecological_score")
             env["constraints"] = score_result.get("constraints") or {}
             env["ecological_evidence"] = score_result.get("environmental_evidence") or {}
@@ -395,7 +431,8 @@ class HabitatSuitabilityService:
             # Il valore precedente viene conservato esclusivamente come raw_score diagnostico.
             legacy_raw_score = self._to_float(score)
             try:
-                env = self.scoring_model.apply_to_env(env)
+                with _measure_sample("campionamento_gss"):
+                    env = self.scoring_model.apply_to_env(env)
                 official_score = self._to_float(env.get("final_score"))
                 if official_score is None:
                     raise ValueError("Score ufficiale assente o non numerico")
@@ -480,6 +517,8 @@ class HabitatSuitabilityService:
         # La griglia scelta dall'utente localizza le zone promettenti; solo quelle
         # vengono ricampionate a risoluzione maggiore. Ogni punto raffinato viene
         # rivalutato integralmente dal motore ecologico, evitando centroidi non valutati.
+        phase("ecologia_raffinamento",
+              details={"punti_valutati": len(features_data), "esclusi_per_quota": excluded_by_altitude})
         if _adaptive_refinement and features_data:
             try:
                 dem_res = self._best_dem_resolution_m(dem_layer, dem_layers)
@@ -541,11 +580,13 @@ class HabitatSuitabilityService:
                             constraint_metadata=constraint_metadata, geology_layer=geology_layer, geology_field=geology_field,
                             soil_layer=soil_layer, soil_field=soil_field, trees_layer=trees_layer, trees_field=trees_field,
                             trail_layer=trail_layer, trail_layers=trail_layers, vegetation_belt_layer=vegetation_belt_layer,
-                            vegetation_belt_field=vegetation_belt_field, dem_layer=dem_layer, dem_layers=dem_layers,
+                            vegetation_belt_field=vegetation_belt_field, fitoclimate_layer=fitoclimate_layer,
+                            dem_layer=dem_layer, dem_layers=dem_layers,
                             dem_band=dem_band, grid_step_m=intermediate_step, top_n=top_n, create_layer=False,
                             visualization_mode="points", context=context, context_point=context_point,
                             locality_context=locality_context, _candidate_points=refined_points_1,
                             _ranking_center=center, _adaptive_refinement=False, _compute_uncertainty=False,
+                            _prepared_trails=_prepared_trails, deadwood_layer=deadwood_layer, _checkpoint=_checkpoint,
                         )
                         refinement_info["levels"] = 1
                         refinement_info["intermediate_points_count"] = len(r1.get("features") or [])
@@ -564,11 +605,13 @@ class HabitatSuitabilityService:
                                     constraint_metadata=constraint_metadata, geology_layer=geology_layer, geology_field=geology_field,
                                     soil_layer=soil_layer, soil_field=soil_field, trees_layer=trees_layer, trees_field=trees_field,
                                     trail_layer=trail_layer, trail_layers=trail_layers, vegetation_belt_layer=vegetation_belt_layer,
-                                    vegetation_belt_field=vegetation_belt_field, dem_layer=dem_layer, dem_layers=dem_layers,
+                                    vegetation_belt_field=vegetation_belt_field, fitoclimate_layer=fitoclimate_layer,
+                            dem_layer=dem_layer, dem_layers=dem_layers,
                                     dem_band=dem_band, grid_step_m=final_step, top_n=top_n, create_layer=False,
                                     visualization_mode="points", context=context, context_point=context_point,
                                     locality_context=locality_context, _candidate_points=refined_points_2,
                                     _ranking_center=center, _adaptive_refinement=False, _compute_uncertainty=False,
+                                    _prepared_trails=_prepared_trails, deadwood_layer=deadwood_layer, _checkpoint=_checkpoint,
                                 )
                                 for row in (r2.get("features") or []):
                                     row["grid_level"] = "refinement_2"
@@ -578,9 +621,15 @@ class HabitatSuitabilityService:
 
                         features_data = list(final_result.get("features") or features_data)
                         grid_step_m = float(final_result.get("grid_step_m") or final_step)
+            except InterruptedError:
+                raise
             except Exception as exc:
                 refinement_info["error"] = str(exc)
 
+        phase("ecologia_graduatoria", status="error" if "error" in refinement_info else "ok",
+              details={"applicato": refinement_info["applied"], "livelli": refinement_info["levels"],
+                       "punti_intermedi": refinement_info.get("intermediate_points_count", 0),
+                       "punti_finali": refinement_info.get("final_points_count", 0)})
         # Ranking finale della soluzione usata da SSI, top10 e selezione.
         # Se non è stato applicato il raffinamento, questi sono gli stessi
         # record della griglia globale già classificati sopra.
@@ -644,6 +693,7 @@ class HabitatSuitabilityService:
             "point_changed_by_gbif": False,
             "adaptive_refinement": refinement_info,
         }
+        phase("ecologia_incertezza", details={"candidati_finali": len(features_data)})
         uncertainty = self.uncertainty_service.estimate(
             buffer_geom,
             features_data,
@@ -672,6 +722,7 @@ class HabitatSuitabilityService:
             # La GSS globale deve restare quella della griglia iniziale, non una
             # somma di piccole heatmap locali prodotte dal raffinamento.
             if mode in ["heatmap", "both"]:
+                phase("ecologia_superficie")
                 heatmap_layer = self._create_heatmap_layer(
                     coarse_features,
                     layer_name="GeoLichen Suitability Surface - globale",
@@ -685,12 +736,14 @@ class HabitatSuitabilityService:
             # I punti restano sempre visibili anche in modalità heatmap. Vengono
             # creati dopo il raster, così QGIS li colloca sopra la superficie GSS.
             if mode in ["points", "heatmap", "both"]:
+                phase("ecologia_layer_punti")
                 result_layer = self._create_points_layer(
                     display_features, layer_name=layer_name, uncertainty=uncertainty
                 )
             elif heatmap_layer is not None:
                 result_layer = heatmap_layer
 
+        phase(None)
         return {
             "original_locality_extent": QgsGeometry(original_locality_extent) if original_locality_extent is not None else None,
             "gbif_corrected_center": uncertainty.get("corrected_center"),
@@ -865,7 +918,9 @@ class HabitatSuitabilityService:
 
     def _substrate_context_for_terrain_v284(self, env, profile):
         resolved = str((profile or {}).get("substrate_group") or (env or {}).get("substrate_group") or "").strip().lower()
-        if resolved in ("soil", "rock", "epiphyte", "lignicolous", "moss"):
+        if resolved in ("soil", "rock", "epiphyte", "lignicolous", "moss", "other") or (
+            resolved == "unknown" and ((profile or {}).get("substrate_resolution_reason") or (env or {}).get("substrate_locked"))
+        ):
             return resolved
         env = env or {}
         profile = profile or {}
@@ -930,7 +985,9 @@ class HabitatSuitabilityService:
         2. solo se il substrato è assente, usa rock_type come fallback.
         """
         resolved = str((profile or {}).get("substrate_group") or (env or {}).get("substrate_group") or "").strip().lower()
-        if resolved in ("soil", "rock", "epiphyte", "lignicolous", "moss"):
+        if resolved in ("soil", "rock", "epiphyte", "lignicolous", "moss", "other") or (
+            resolved == "unknown" and ((profile or {}).get("substrate_resolution_reason") or (env or {}).get("substrate_locked"))
+        ):
             return resolved
 
         env = env or {}
@@ -1195,11 +1252,14 @@ class HabitatSuitabilityService:
         access_contexts=None,
         vegetation_belt_layer=None,
         vegetation_belt_field=None,
+        fitoclimate_layer=None,
         dem_layer=None,
         dem_layers=None,
         dem_band=1,
         _altitude_profile=None,
         _forest_geometry_cache=None,
+        _forest_distance_source=None,
+        _measure_sample=nullcontext,
     ):
         env = {
             "altitude": None,
@@ -1236,6 +1296,7 @@ class HabitatSuitabilityService:
             "forest_lithology": "",
             "forest_dist_m": None,
             "forest_dist_score": 0.0,
+            "forest_distance_source": _forest_distance_source,
             "vegetation_belt": None,
             "vegetation_belt_raw": "",
             "vegetation_belt_match": None,
@@ -1268,7 +1329,9 @@ class HabitatSuitabilityService:
         selected_priority = None
         for index, layer in enumerate(candidate_dems):
             try:
-                value = float(self._sample_raster_value(layer, pt_wgs84, band=dem_band))
+                with _measure_sample("campionamento_dem_quota"):
+                    sampled = self._sample_raster_value(layer, pt_wgs84, band=dem_band)
+                value = float(sampled)
                 if math.isfinite(value):
                     valid_samples.append((layer, value, index + 1))
                     if selected_dem is None:
@@ -1296,27 +1359,44 @@ class HabitatSuitabilityService:
                 env["_excluded_by_record_altitude"] = True
                 return env
         if selected_dem is not None:
-            neighbours = self._dem_neighbour_values(selected_dem, pt_wgs84, band=dem_band)
-            env["slope"] = self._slope_from_neighbours(neighbours)
-            env["aspect"] = self._aspect_from_neighbours(neighbours)
-            env["aspect_class"] = self._aspect_to_class(env.get("aspect"))
-            env["exposure"] = self._aspect_to_exposure(env.get("aspect"))
+            with _measure_sample("campionamento_dem_terreno"):
+                neighbours = self._dem_neighbour_values(selected_dem, pt_wgs84, band=dem_band)
+                env["slope"] = self._slope_from_neighbours(neighbours)
+                env["aspect"] = self._aspect_from_neighbours(neighbours)
+                env["aspect_class"] = self._aspect_to_class(env.get("aspect"))
+                env["exposure"] = self._aspect_to_exposure(env.get("aspect"))
 
         if geology_layer and geology_field:
-            val = self._value_at_point(geology_layer, geology_field, pt_wgs84)
+            with _measure_sample("campionamento_geologia"):
+                val = self._value_at_point(geology_layer, geology_field, pt_wgs84)
+            if val is not None and QgsVariantUtils.isNull(val):
+                val = None
             env["rock_type"] = self._normalize_rock_type(val)
             env["rock_raw"] = str(val) if val not in [None, ""] else ""
+            env["geology_source"] = geology_layer.name()
+            env["geology_field"] = geology_field
+            env["geology_attribution"] = geology_layer.customProperty("geolichen/attribution", "")
 
         if soil_layer and soil_field:
-            soil_feat = self._feature_at_point(soil_layer, pt_wgs84)
+            with _measure_sample("campionamento_suolo"):
+                soil_feat = self._feature_at_point(soil_layer, pt_wgs84)
+            env["soil_source"] = soil_layer.name()
             val = soil_feat[soil_field] if soil_feat is not None and soil_field in soil_feat.fields().names() else None
             env["soil_raw"] = str(val) if val not in [None, ""] else ""
             if not self.soil_service.normalize_soil_ph(val):
                 env["substrate"] = self._normalize_substrate(val)
 
-            # GeoLichen 3.1: pH numerico generico da qualunque campo del layer suolo.
+            # Confirmed 15.6.37 mappings select one measurement/method. Keep
+            # the legacy cross-field fallback only for unconfigured callers.
             try:
-                ph_num, ph_field, ph_raw = self.soil_service.extract_numeric_ph_from_feature(soil_feat)
+                mapping = json.loads(str(soil_layer.customProperty('geolichen/environment_field/soil', '{}')))
+                if isinstance(mapping, dict) and mapping.get('field') == soil_field:
+                    numeric = re.fullmatch(r'\s*(?:ph\s*[:=]?\s*)?\d{1,2}(?:[.,]\d+)?\s*',
+                                           str(val), re.IGNORECASE)
+                    ph_num = self.soil_service.parse_numeric_ph(val) if numeric else None
+                    ph_field, ph_raw = soil_field, str(val) if val is not None else ''
+                else:
+                    ph_num, ph_field, ph_raw = self.soil_service.extract_numeric_ph_from_feature(soil_feat)
             except Exception:
                 ph_num, ph_field, ph_raw = None, "", ""
 
@@ -1336,11 +1416,13 @@ class HabitatSuitabilityService:
                     env["soil_ph"] = soil_ph
                     env["soil_ph_class"] = soil_ph
                     env["soil_ph_raw"] = str(val)
+                    env["soil_ph_field"] = soil_field
                 else:
                     env["substrate"] = self._normalize_substrate(val)
 
         if trees_layer and trees_field:
-            val = self._value_at_point(trees_layer, trees_field, pt_wgs84)
+            with _measure_sample("campionamento_bosco"):
+                val = self._value_at_point(trees_layer, trees_field, pt_wgs84)
             if val:
                 env["tree_observation_source"] = "forest_polygon"
                 env["tree_type"] = str(val)
@@ -1353,30 +1435,37 @@ class HabitatSuitabilityService:
                 except Exception:
                     env["tree_traits"] = {}
                     env["observed_tree"] = ""
-                if env.get("substrate") is None:
-                    env["substrate"] = "bosco"
             else:
                 env["tree_raw"] = ""
                 env["tree_traits"] = {}
                 env["observed_tree"] = ""
-                env["tree_match_reason"] = "tipo forestale assente nel punto; valutata la distanza dal bosco più vicino"
+                env["tree_match_reason"] = "tipo forestale assente nel punto"
 
         try:
-            if trees_layer:
-                env["forest_dist_m"] = self._distance_to_nearest_feature_m(trees_layer, pt_wgs84, _geometry_cache=_forest_geometry_cache)
-                env["forest_dist_score"] = 0.0  # calcolato dopo, quando il profilo è disponibile
+            if trees_layer and _forest_distance_source:
+                with _measure_sample("campionamento_distanza_bosco"):
+                    env["forest_dist_m"] = self._distance_to_nearest_feature_m(
+                        trees_layer, pt_wgs84, _geometry_cache=_forest_geometry_cache)
         except Exception:
             pass
 
-        if vegetation_belt_layer and vegetation_belt_field:
-            val = self._value_at_point(vegetation_belt_layer, vegetation_belt_field, pt_wgs84)
+        if fitoclimate_layer is not None:
+            with _measure_sample("campionamento_fitoclima"):
+                env.update(FitoclimateService.candidate_context(self._feature_at_point(fitoclimate_layer, pt_wgs84)))
+            if env.get('fitoclimate_raw'):
+                env['vegetation_belt'] = env['fitoclimate_raw']
+                env['vegetation_belt_raw'] = env['fitoclimate_raw']
+        elif vegetation_belt_layer and vegetation_belt_field:
+            with _measure_sample("campionamento_fitoclima"):
+                val = self._value_at_point(vegetation_belt_layer, vegetation_belt_field, pt_wgs84)
             if val not in [None, ""]:
                 env["vegetation_belt_raw"] = str(val)
                 env["vegetation_belt"] = self._normalize_vegetation_belt(val)
             else:
                 env["vegetation_belt_raw"] = ""
 
-        nearest_access = self._nearest_accessibility_v293(pt_wgs84, access_contexts=access_contexts)
+        with (_measure_sample("campionamento_distanza_sentieri") if access_contexts else nullcontext()):
+            nearest_access = self._nearest_accessibility_v293(pt_wgs84, access_contexts=access_contexts)
         try:
             vt_names = [c.get("layer_name") for c in (access_contexts or []) if c.get("vector_tile")]
             if vt_names:
@@ -1397,11 +1486,9 @@ class HabitatSuitabilityService:
             env["trail_bonus"] = self._trail_bonus(env.get("trail_dist_m"))
             env["trail_penalty"] = self._trail_penalty(env.get("trail_dist_m"))
         elif trail_layer:
-            env["trail_dist_m"] = self._distance_to_nearest_feature(
-                trail_layer,
-                pt_wgs84,
-                trail_context=trail_context
-            )
+            with _measure_sample("campionamento_distanza_sentieri"):
+                env["trail_dist_m"] = self._distance_to_nearest_feature(
+                    trail_layer, pt_wgs84, trail_context=trail_context)
             env["trail_source"] = trail_layer.name() if hasattr(trail_layer, "name") else ""
             env["trail_bonus"] = self._trail_bonus(env.get("trail_dist_m"))
             env["trail_penalty"] = self._trail_penalty(env.get("trail_dist_m"))
@@ -1830,12 +1917,12 @@ class HabitatSuitabilityService:
             "muschio": "moss", "muscicolo": "moss",
         }
         group = aliases.get(group, group)
-        if group not in {"soil", "rock", "epiphyte", "lignicolous", "moss", "unknown"}:
+        if group not in {"soil", "rock", "epiphyte", "lignicolous", "moss", "other", "unknown"}:
             group = "unknown"
 
         pipeline_map = {
             "soil": "soil", "moss": "soil", "rock": "geology",
-            "epiphyte": "trees", "lignicolous": "trees", "unknown": "generic",
+            "epiphyte": "trees", "lignicolous": "trees", "other": "generic", "unknown": "generic",
         }
         primary = (
             layer_decision.get("primary_pipeline")
@@ -1845,12 +1932,10 @@ class HabitatSuitabilityService:
             or pipeline_map[group]
         )
 
-        record_substrate = (
-            profile.get("record_substrate")
-            or profile.get("substrate_raw")
-            or locks.get("substrate_raw")
-            or locks.get("substrate")
-        )
+        substrate_source = str(profile.get("substrate_source") or "unknown")
+        record_substrate = profile.get("record_substrate")
+        if substrate_source.startswith("specimen_label") or substrate_source == "ecological_notes":
+            record_substrate = record_substrate or profile.get("substrate_raw")
         habitat_evidence = {
             "observed": profile.get("record_habitat_raw") or profile.get("habitat_raw"),
             "interpreted": profile.get("interpreted_habitat") or profile.get("habitat_interpreted"),
@@ -1859,7 +1944,7 @@ class HabitatSuitabilityService:
 
         return EcologicalContext(
             substrate_group=group,
-            substrate_source=str(profile.get("substrate_source") or "unknown"),
+            substrate_source=substrate_source,
             substrate_locked=bool(profile.get("substrate_locked") or locks.get("substrate")),
             substrate_confidence=profile.get("substrate_confidence"),
             substrate_resolution_reason=profile.get("substrate_resolution_reason"),
@@ -1877,6 +1962,7 @@ class HabitatSuitabilityService:
             },
             layer_decision=layer_decision,
             primary_pipeline=str(primary),
+            wood_condition=str(profile.get("wood_condition") or "") if group == "lignicolous" else "",
             record_substrate=record_substrate,
             record_habitat=habitat_evidence.get("observed"),
             record_notes=habitat_evidence.get("notes"),
@@ -1891,6 +1977,9 @@ class HabitatSuitabilityService:
         """
         env = env or {}
         profile = profile or {}
+        if env.get('fitoclimate_label'):
+            env['vegetation_belt_match'], env['fitoclimate_italic'] = FitoclimateService.belt_comparison(
+                env.get('fitoclimate_raw'), profile)
         context = ecological_context or self._build_ecological_context(profile)
         context_dict = context.to_dict()
 
@@ -1906,6 +1995,7 @@ class HabitatSuitabilityService:
                               or self.soil_service.infer_ph_preference(profile))
         env["primary_pipeline"] = context.primary_pipeline
         env["environmental_pipeline"] = context.primary_pipeline
+        env["wood_condition"] = context.wood_condition
         env["record_substrate"] = context.record_substrate
         env["record_substrate_raw"] = context.record_substrate
         env["record_habitat_raw"] = context.record_habitat
@@ -1913,7 +2003,7 @@ class HabitatSuitabilityService:
         env["habitat_evidence"] = context.habitat_evidence
         env["italic_profile_used"] = any(bool(value) for value in (context.italic_profile or {}).values())
         env["italic_role"] = (
-            "fallback" if context.substrate_source == "italic_profile"
+            "fallback" if context.substrate_source.lower().startswith("italic")
             else "ecological_support"
         )
 
@@ -2012,17 +2102,19 @@ class HabitatSuitabilityService:
         )
         return any(term in text for term in rock_terms)
 
-    def _forest_distance_score(self, profile, forest_dist_m):
-        """Score continuo 0–100 della prossimità forestale per epifiti.
+    @staticmethod
+    def _forest_distance_source(profile, context):
+        if context.substrate_group in {"epiphyte", "lignicolous"}:
+            return "resolved_substrate"
+        if context.substrate_group != "unknown" or context.substrate_locked or context.record_substrate:
+            return None
+        italic = profile.get("italic_profile") or profile
+        if SubstrateResolutionService().italic_has_woody_substrate(italic):
+            return "italic_mixed_substrates"
+        return None
 
-        Il valore è diagnostico e viene anche letto dal nuovo modello GSS. Per
-        taxa non epifiti/lignicoli resta 0 e non modifica il ranking.
-        """
-        try:
-            if not self.tree_service.is_epiphytic_or_lignicolous(profile):
-                return 0.0
-        except Exception:
-            return 0.0
+    def _forest_distance_score(self, forest_dist_m):
+        """Legacy score for candidates with an applicable forest distance."""
         try:
             if forest_dist_m is None:
                 return 0.0
@@ -2549,6 +2641,10 @@ class HabitatSuitabilityService:
     def _exclude_by_vegetation_belt(self, env, profile):
         env = env or {}
         profile = profile or {}
+
+        if env.get('fitoclimate_label'):
+            # The fitoclimatic comparison uses ordinal classes, not an elevation constraint.
+            return False
 
         if self._parse_altitude_value(env.get("record_altitude")) is not None:
             env["vegetation_belt_match"] = "not_used_record_altitude_present"
@@ -3712,6 +3808,8 @@ class HabitatSuitabilityService:
             QgsField("env_qcov", FieldType.Double),
             QgsField("env_neut", FieldType.Double),
             QgsField("env_status", FieldType.String),
+            QgsField("fitoclima", FieldType.String),
+            QgsField("fit_italic", FieldType.String),
         ])
         layer.updateFields()
 
@@ -3929,6 +4027,8 @@ class HabitatSuitabilityService:
             feat["env_cov"] = self._to_float(env.get("environmental_available_weight"))
             feat["env_qcov"] = self._to_float(env.get("environmental_quality_coverage"))
             feat["env_neut"] = self._to_float(env.get("environmental_neutral_contribution"))
+            feat['fitoclima'] = env.get('fitoclimate_label') or ''
+            feat['fit_italic'] = env.get('fitoclimate_italic') or ''
             feat["env_status"] = str(env.get("environmental_status") or "")
             feats.append(feat)
 
@@ -3943,31 +4043,39 @@ class HabitatSuitabilityService:
         """Simbologia chiara e leggibile per i candidati, con dimensione per rank."""
         try:
             root = QgsRuleBasedRenderer.Rule(None)
-            # Dimensioni volutamente compatte per lasciare leggibile la basemap.
-            # I valori sono in millimetri (circa 8, 7, 6 e 4 px a 96 dpi).
-            # Il colore dipende esclusivamente dal rank. In precedenza le regole
-            # richiedevano anche grid_lvl <> 'global': quando il raffinamento non
-            # veniva generato, tutti i candidati rimanevano global e apparivano
-            # quindi con il solo simbolo grigio della griglia globale.
+            # Rank 1 has a distinct shape and halo, not only a different color.
+            # Other ranks stay compact. Symbol sizes are display millimetres,
+            # independent of the search grid and model uncertainty.
             rules = [
-                # Il Rank 1 finale è sempre verde e cerchiato in rosso.
-                ("\"rank\" = 1", 'Rank 1 finale', '124,255,107,255', '#ff1744', 0.75, 2.8),
+                ("\"rank\" = 1", 'Rank 1 — punto più probabile', '255,214,0,255', '#202020', 0.55, 5.2),
                 ("\"rank\" >= 2 AND \"rank\" <= 10", 'Rank 2-10', '255,241,118,255', '#555555', 0.30, 1.9),
                 ("\"rank\" >= 11 AND \"rank\" <= 50", 'Rank 11-50', '255,183,77,255', '#555555', 0.30, 1.6),
                 ("\"rank\" > 50", 'Rank >50', '255,255,255,210', '#555555', 0.30, 1.1),
             ]
             for expression, label, fill, outline, outline_width, size in rules:
                 symbol = QgsMarkerSymbol.createSimple({
-                    'name': 'circle',
+                    'name': 'star' if expression == '"rank" = 1' else 'circle',
                     'color': fill,
                     'outline_color': outline,
                     'outline_width': str(outline_width),
                     'size': str(size),
                     'size_unit': 'MM',
                 })
+                if expression == '"rank" = 1':
+                    halo = QgsSimpleMarkerSymbolLayer.create({
+                        'name': 'circle', 'color': '255,255,255,220',
+                        'outline_color': '#202020', 'outline_width': '0.2',
+                        'size': '6.2', 'size_unit': 'MM',
+                    })
+                    symbol.insertSymbolLayer(0, halo)
                 rule = QgsRuleBasedRenderer.Rule(symbol, 0, 0, expression, label)
                 root.appendChild(rule)
-            layer.setRenderer(QgsRuleBasedRenderer(root))
+            renderer = QgsRuleBasedRenderer(root)
+            # Draw rank 1 last so nearby candidates cannot cover its symbol.
+            renderer.setOrderBy(QgsFeatureRequest.OrderBy([
+                QgsFeatureRequest.OrderByClause('"rank"', False)]))
+            renderer.setOrderByEnabled(True)
+            layer.setRenderer(renderer)
             try:
                 layer.setDisplayExpression(
                     "concat('Rank ', to_string(\"rank\"), ' — ', coalesce(\"grid_lvl\", ''))"

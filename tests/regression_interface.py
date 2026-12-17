@@ -8,6 +8,7 @@ import copy
 import importlib.util
 import math
 import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -79,6 +80,7 @@ class InterfaceRegression(unittest.TestCase):
                                            locality='locality', scientific_name='scientific_name')
         self.c.input_layer = self.records
         self.c.active_layer = self.records
+        self.dock.cmbDemMode.setCurrentIndex(self.dock.cmbDemMode.findData('local'))
         self.dock.chkUseOsmTrails.setChecked(False)
         self.errors = []
         self.c._warn = self.errors.append
@@ -100,7 +102,7 @@ class InterfaceRegression(unittest.TestCase):
         self.c._create_locality_context('Test town', 'Test locality')
         self.c._sync_locality_extents(search_extent=self.c.search_extent)
 
-    def automatic_analysis(self, radius):
+    def automatic_analysis(self, radius, action=None):
         from geolichen.services.geocoding_service import GeocodingResult
         boundary = metric_buffer(radius)
         result = GeocodingResult(ok=True, feature={
@@ -108,14 +110,361 @@ class InterfaceRegression(unittest.TestCase):
             'place_name': 'Test locality', 'place_type': ['locality'],
         }, matched_source='locality')
         with patch.object(self.c.geocoding_service, 'geocode_prefer_municipality', return_value=result), \
-             patch.object(self.c, '_select_geocoding_candidate_if_needed', side_effect=lambda candidate: candidate), \
+             patch.object(self.c, '_select_geocoding_candidate_if_needed', side_effect=lambda candidate: candidate) as choose, \
              patch.object(self.c.initial_boundary_service, 'build_extents', return_value={
                  'search_extent': boundary, 'documented_extent': QgsGeometry(boundary),
              }), patch.object(self.c.italic_service, 'fetch_profile', side_effect=lambda *a: copy.deepcopy(PROFILE)):
-            self.c.analyze_selected_record()
+            (action or self.c.analyze_selected_record)()
+        choose.assert_called_once_with(result)
         self.assertFalse(self.errors, self.errors)
         self.assertIsNotNone(self.c.current_environment_result)
         return boundary
+
+    def test_prepared_label_preserves_original_and_deadwood_evidence(self):
+        from geolichen.models.input_mapping_model import InputMappingModel
+        from geolichen.services.specimen_table_service import SpecimenTableService
+        from geolichen.services.substrate_resolution_service import SubstrateResolutionService
+
+        source = QgsVectorLayer('None?field=cartellino:string', 'Trascrizioni', 'memory')
+        feature = QgsFeature(source.fields())
+        label = 'Monte Pornina, comune di Vione; ca. 1.900 m; su legno marcio di larice'
+        feature.setAttributes([label])
+        row = SpecimenTableService().prepare_row(feature, InputMappingModel(), 'cartellino', 1)
+        self.assertEqual(row['localita'], 'Monte Pornina')
+        self.assertEqual(row['comune'], 'Vione')
+        self.assertEqual(row['quota'], 'ca. 1900 m')
+        self.assertEqual(self.c.habitat_suitability_service._parse_altitude_value(row['quota']), 1900)
+        self.assertEqual(row['cartellino_originale'], label)
+        resolver = SubstrateResolutionService()
+        self.assertEqual(resolver.resolve(substrate=row['substrato']).wood_condition, 'deadwood')
+        self.assertFalse(resolver.resolve(substrate='legno').wood_condition)
+        self.assertFalse(resolver.resolve(notes='su roccia presso legno morto').wood_condition)
+        self.assertFalse(resolver.resolve(substrate='roccia', italic_profile={'substrata': ['dead wood']}).wood_condition)
+
+        area = metric_buffer(150)
+        surveys = QgsVectorLayer('Polygon?crs=EPSG:4326', 'Rilievi legno morto', 'memory')
+        polygon = QgsFeature(surveys.fields())
+        polygon.setGeometry(metric_buffer(25))
+        self.assertTrue(surveys.dataProvider().addFeatures([polygon])[0])
+        outside = QgsPointXY(10.201, 46.05)
+        result = self.c.habitat_suitability_service.find_best_point(
+            area, {'substrate_group': 'lignicolous', 'wood_condition': 'deadwood'},
+            deadwood_layer=surveys, _candidate_points=[outside, QgsPointXY(10.2, 46.05)],
+            create_layer=False, _adaptive_refinement=False)
+        inside_row = next(candidate for candidate in result['features'] if candidate['env'].get('deadwood_source'))
+        outside_row = next(candidate for candidate in result['features'] if not candidate['env'].get('deadwood_source'))
+        self.assertEqual(inside_row['env']['ecological_evidence']['tree_forest']['score'], 95.0)
+        self.assertIsNone(outside_row['env']['ecological_evidence']['tree_forest']['score'])
+
+    def test_preparation_reads_locality_as_cartellino_even_when_map_repeats_it(self):
+        from geolichen.gui.field_mapping_dialog import FieldMappingDialog
+        from geolichen.services.specimen_table_service import SpecimenTableService
+
+        source = QgsVectorLayer('None?field=locality:string&field=verbatimIdentification:string'
+                                '&field=specimenID:string&field=verbatimElevation:string', 'Trascrizioni', 'memory')
+        feature = QgsFeature(source.fields())
+        source_text = 'Monte Pornina, comune di Vione, 300 m a nord della malga, ca. 1900 m, su legno morto'
+        feature.setAttributes([source_text, 'Testus species', '001', None])
+        dialog = FieldMappingDialog(source.fields().names(), prepare=True)
+        for key in ('municipality', 'substrate', 'elevation'):
+            combo = dialog.combos[key]
+            combo.setCurrentIndex(combo.findData('locality'))
+        dialog.label_combo.setCurrentIndex(dialog.label_combo.findData('locality'))
+        dialog.accept()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        row = SpecimenTableService().prepare_row(feature, dialog.get_mapping(), 'locality', 1)
+        self.assertEqual(row['localita'], 'Monte Pornina, 300 m a nord della malga')
+        self.assertEqual(row['comune'], 'Vione')
+        self.assertEqual(row['quota'], 'ca. 1900 m')
+        self.assertEqual(row['substrato'], 'legno morto')
+        self.assertEqual(row['cartellino_originale'], source_text)
+        self.assertEqual(json.loads(row['gl_fonti_lettura'])['quota'], 'locality')
+
+    def test_preparation_extracts_embedded_fields_from_different_unknown_columns(self):
+        from geolichen.models.input_mapping_model import InputMappingModel
+        from geolichen.services.specimen_table_service import REVIEW, SpecimenTableService
+
+        source = QgsVectorLayer('None?field=uno:string&field=due:string&field=tre:string', 'Trascrizioni', 'memory')
+        feature = QgsFeature(source.fields())
+        feature.setAttributes(['Locality: Monte Fleons, alt. 2100 m; 46°38′30″N 12°44′50″E',
+                               'Taxon: Testus species; habitat: beech forest; raccolto su micaschist',
+                               'Specimen ID: A-19; Date: 17.8.1996; collected by: J. Example'])
+        row = SpecimenTableService().prepare_row(feature, InputMappingModel(), None, 1)
+        self.assertEqual(row['localita'], 'Monte Fleons')
+        self.assertEqual(row['taxon'], 'Testus species')
+        self.assertEqual(row['record_id'], 'A-19')
+        self.assertEqual(row['quota'], '2100 m')
+        self.assertEqual(row['roccia'], 'micascisto')
+        self.assertEqual(row['habitat_cartellino'], 'faggeta')
+        self.assertEqual(row['data_cartellino'], '17.8.1996')
+        self.assertEqual(row['raccoglitore'], 'J. Example')
+        self.assertAlmostEqual(row['lat_cartellino_dec'], 46.641666667, places=8)
+        self.assertEqual(row['gl_stato'], REVIEW)
+        self.assertEqual(json.loads(row['gl_fonti_lettura'])['substrato'], 'due')
+
+    def test_preparation_preserves_conflicting_elevation_and_ignores_path_offsets(self):
+        from geolichen.models.input_mapping_model import InputMappingModel
+        from geolichen.services.specimen_table_service import REVIEW, SpecimenTableService
+
+        source = QgsVectorLayer('None?field=locality:string&field=verbatimElevation:string', 'Trascrizioni', 'memory')
+        feature = QgsFeature(source.fields())
+        feature.setAttributes(['Monte Fleons, 500 m unterhalb der Malga, 2100 m', '1900 m'])
+        row = SpecimenTableService().prepare_row(feature, InputMappingModel(), None, 1)
+        self.assertEqual(row['quota'], '1900 m')
+        self.assertIn('500 m unterhalb', row['localita'])
+        self.assertNotIn('2100 m', row['localita'])
+        self.assertIn('Quote discordanti', row['gl_import_note'])
+        self.assertEqual(row['gl_stato'], REVIEW)
+
+    def test_herbarium_import_preserves_originals_and_distinguishes_source_coordinates(self):
+        from geolichen.services.field_mapper_service import FieldMapperService
+        from geolichen.services.specimen_table_service import SpecimenTableService, REVIEW
+        from geolichen.services.specimen_batch_service import is_work_table
+
+        fields = ['specimenID', 'imageName', 'verbatimIdentification', 'locality', 'habitat',
+                  'verbatim_substratum', 'verbatimElevation', 'verbatimLatitude',
+                  'verbatimLongitude', 'new_identification']
+        source = QgsVectorLayer('None' + ''.join(('?' if i == 0 else '&') + f'field={name}:string'
+                                                   for i, name in enumerate(fields)), 'Trascrizioni', 'memory')
+        feature = QgsFeature(source.fields())
+        locality = 'Italien, Friuli: Conconello am NE Stadtrand von Trieste'
+        feature.setAttributes(['0007', 'example.jpg', 'Aspicilia flavida', locality, 'Buchen-Tannen-Fichtenwald',
+                               'morschen Strünken', 'um 1.900 m', '46°38′30″N',
+                               '12°44′50″E', 'Eiglera flavida (Hepp.) Haf.'])
+        service = SpecimenTableService()
+        mapping = FieldMapperService().suggest_mapping(fields)
+        row = service.prepare_row(feature, mapping, None, 1)
+        self.assertEqual(row['record_id'], '0007')
+        self.assertEqual(row['localita_originale'], locality)
+        self.assertEqual(row['localita_ricerca'], 'Conconello')
+        self.assertIn('al margine nord-est di Trieste', row['localita'])
+        self.assertEqual(row['esposizione_cartellino'], '')
+        self.assertEqual(row['substrato'], 'ceppaie marcescenti')
+        self.assertEqual(service.substrates.resolve(substrate=row['substrato']).wood_condition, 'deadwood')
+        self.assertEqual(row['quota'], 'ca. 1900 m')
+        self.assertEqual(row['taxon_originale'], 'Aspicilia flavida')
+        self.assertEqual(row['taxon'], 'Eiglera flavida (Hepp.) Haf.')
+        self.assertEqual(row['gl_stato'], REVIEW)
+        self.assertAlmostEqual(row['lat_cartellino_dec'], 46.641666667, places=8)
+        layer = service.write([row], Path(TEMP) / 'herbarium-transcriptions.gpkg')
+        self.assertTrue(is_work_table(layer))
+        saved = next(layer.getFeatures())
+        self.assertEqual(saved['longitude'], NULL)
+        self.assertEqual(saved['latitude'], NULL)
+        self.assertAlmostEqual(saved['lon_cartellino_dec'], 12.747222222, places=8)
+        constraints = self.c.record_constraints_service.extract_record_constraints(
+            saved, FieldMapperService().suggest_mapping(layer.fields().names()))
+        self.assertIsNone(constraints['record_aspect'])
+        self.assertIsNone(service.prepare_row(QgsFeature(source.fields()), mapping, None, 2))
+
+    def test_transcription_geometry_and_translation_keep_ambiguous_values_for_review(self):
+        from geolichen.services.herbarium_transcription_service import (
+            explicit_exposures, normalize_transcribed_elevation, parse_angle,
+        )
+        from geolichen.services.specimen_table_service import SpecimenTableService
+
+        self.assertEqual(explicit_exposures('a nord-est di Trieste', 'Slope exposed to the N'), {'N'})
+        self.assertEqual(explicit_exposures('SO-exponierte Trockenhänge', 'esposto a NO'), {'SE', 'NW'})
+        self.assertIsNone(parse_angle('46°38′10-15″N', 'latitude'))
+        self.assertIsNone(parse_angle('46°60′N', 'latitude'))
+        self.assertIsNone(parse_angle('12°12′N', 'longitude'))
+        self.assertEqual(normalize_transcribed_elevation('± 1.850–2.100 m'), 'ca. 1850 - 2100 m')
+        self.assertEqual(normalize_transcribed_elevation("2300' - 3000'"), '')
+        coordinates = SpecimenTableService._transcription_coordinates('UTM WGS84 32T 649245', '5124913')
+        self.assertIn('EPSG:32632', coordinates[2])
+        self.assertIsNone(SpecimenTableService._transcription_coordinates('805100', '151800'))
+
+    def test_prepared_table_uses_specimen_headers_and_keeps_detailed_substrate(self):
+        from geolichen.models.input_mapping_model import InputMappingModel
+        from geolichen.services.specimen_batch_service import is_work_table, save_result
+        from geolichen.services.specimen_table_service import SpecimenTableService, stored_input_fields
+
+        source = QgsVectorLayer('None?field=cartellino:string', 'Trascrizioni', 'memory')
+        feature = QgsFeature(source.fields())
+        feature.setAttributes(['Taxon: Testus species; Località: Dolomiten, Passo Pordoi; '
+                               '1900–2100 m; su legno marcio di Larix; habitat: beech forest'])
+        service = SpecimenTableService()
+        row = service.prepare_row(feature, InputMappingModel(), None, 1)
+        layer = service.write([row], Path(TEMP) / 'specimen-model.gpkg')
+        self.assertTrue(is_work_table(layer))
+        self.assertEqual(layer.fields().names()[:11], [
+            'fid', 'record_id', 'Taxon', 'Località', 'Comune', 'Area cartellino', 'Substrato',
+            'Roccia', 'Forofita (epifiti)', 'Quota', 'Note',
+        ])
+        saved = next(layer.getFeatures())
+        self.assertEqual(saved['Località'], 'Passo Pordoi')
+        self.assertEqual(saved['Area cartellino'], 'Dolomiti')
+        self.assertEqual(saved['Forofita (epifiti)'], 'Larix')
+        self.assertEqual(saved['Substrato'], 'Legno morto')
+        self.assertIn('faggeta', saved['Note'])
+        self.assertEqual((saved['quota_min_m'], saved['quota_max_m']), (1900, 2100))
+        mapping = InputMappingModel(**stored_input_fields(layer))
+        constraints = self.c.record_constraints_service.extract_record_constraints(saved, mapping)
+        self.assertEqual(constraints['substrate_raw'], 'legno marcio di Larix')
+        saved['Substrato'] = 'Suolo'
+        constraints = self.c.record_constraints_service.extract_record_constraints(saved, mapping)
+        self.assertEqual(constraints['substrate_raw'], 'Suolo')
+        save_result(layer, saved.id(), {'incertezza_gbif_m': 325, 'incertezza_modello_m': 87})
+        confirmed = layer.getFeature(saved.id())
+        self.assertEqual((confirmed['inc_loc_m'], confirmed['inc_geo_m']), (325, 87))
+
+    def test_sequence_uses_real_pipeline_and_refers_wrong_locality(self):
+        from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
+        from geolichen.services.geocoding_service import GeocodingResult
+        from geolichen.services.specimen_table_service import DONE, READY, REVIEW, SpecimenTableService
+
+        path = Path(TEMP) / 'batch-synthetic.gpkg'
+        layer = SpecimenTableService().write([
+            {'gl_id': 'GL-01', 'gl_stato': READY, 'localita': 'Monte Pornina', 'comune': 'Vione', 'taxon': 'Test species'},
+            {'gl_id': 'GL-02', 'gl_stato': READY, 'localita': 'Foppe di Braone', 'comune': 'Braone', 'taxon': 'Test species'},
+        ], path)
+        QgsProject.instance().addMapLayer(layer)
+        dialog = SpecimenBatchDialog(self.c, layer, self.iface.mainWindow())
+        dialog.preview.setChecked(False)
+        self.c._batch_dialog = dialog
+        confirmed = {'center': [10.2, 46.05], 'text': 'Monte Pornina', 'place_name': 'Monte Pornina, Vione',
+                     'place_type': ['poi'], '_geolichen_confirmed_locality': True}
+        wrong = {'center': [10.2, 46.05], 'text': 'Municipio di Braone', 'place_name': 'Municipio di Braone',
+                 'place_type': ['poi'], 'properties': {'city': 'Braone', 'osm_value': 'townhall'}}
+        boundary = metric_buffer(85)
+
+        def lookup(*, locality_context, **kwargs):
+            self.assertTrue(self.c.geocoding_service.cache_only)
+            candidate = confirmed if locality_context.municipality == 'Vione' else wrong
+            return GeocodingResult(ok=True, feature=candidate, candidates=[candidate], matched_source='locality')
+
+        with patch.object(self.c.geocoding_service, 'geocode_prefer_municipality', side_effect=lookup), \
+             patch.object(self.c, '_select_geocoding_candidate_if_needed') as user_dialog, \
+             patch.object(self.c.initial_boundary_service, 'build_extents', return_value={
+                 'search_extent': boundary, 'documented_extent': QgsGeometry(boundary),
+             }), patch.object(self.c.italic_service, 'fetch_profile', return_value=copy.deepcopy(PROFILE)):
+            dialog._start()
+            for _ in range(10):
+                APP.processEvents()
+                if not dialog.running:
+                    break
+            self.assertFalse(dialog.running)
+            user_dialog.assert_not_called()
+
+        saved = QgsVectorLayer(f'{path}|layername=campioni_geolichen', 'Rilettura', 'ogr')
+        rows = {feature['gl_id']: feature for feature in saved.getFeatures()}
+        self.assertEqual(rows['GL-01']['gl_stato'], DONE, rows['GL-01']['gl_dettaglio'])
+        self.assertAlmostEqual(rows['GL-01']['longitude'], 10.2, places=2)
+        self.assertEqual(rows['GL-02']['gl_stato'], REVIEW, rows['GL-02']['gl_dettaglio'])
+        self.assertIn('Municipio di Braone', rows['GL-02']['gl_dettaglio'])
+        self.assertEqual(rows['GL-02']['longitude'], NULL)
+
+        selected = {'center': [10.2, 46.05], 'text': 'Foppe di Braone', 'place_name': 'Foppe di Braone',
+                    'place_type': ['locality']}
+        confirmed_by_user = GeocodingResult(ok=True, feature=selected, candidates=[selected], matched_source='locality')
+        dialog.review_localities.setChecked(True)
+        with patch.object(self.c.geocoding_service, 'geocode_prefer_municipality', side_effect=lookup), \
+             patch.object(self.c, '_select_geocoding_candidate_if_needed',
+                          return_value=confirmed_by_user) as selector, \
+             patch.object(self.c.initial_boundary_service, 'build_extents', return_value={
+                 'search_extent': boundary, 'documented_extent': QgsGeometry(boundary),
+             }), patch.object(self.c.italic_service, 'fetch_profile', return_value=copy.deepcopy(PROFILE)):
+            dialog._start()
+            for _ in range(10):
+                APP.processEvents()
+                if not dialog.running:
+                    break
+            self.assertFalse(dialog.running)
+            self.assertTrue(selector.call_args.kwargs['allow_interactive_search'])
+            self.assertEqual(layer.getFeature(rows['GL-02'].id())['gl_stato'], DONE)
+
+    def test_batch_stop_keeps_committed_rows_and_can_resume(self):
+        from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
+        from geolichen.services.specimen_table_service import DONE, READY, SpecimenTableService
+
+        layer = SpecimenTableService().write([
+            {'gl_id': f'GL-0{index}', 'gl_stato': READY, 'localita': 'Test'}
+            for index in range(1, 4)
+        ], Path(TEMP) / 'batch-stop.gpkg')
+        QgsProject.instance().addMapLayer(layer)
+        dialog = SpecimenBatchDialog(self.c, layer, self.iface.mainWindow())
+        dialog.preview.setChecked(False)
+        self.c._batch_dialog = dialog
+        handled = []
+
+        def analyse(source, fid):
+            name = source.getFeature(fid)['gl_id']
+            handled.append(name)
+            if handled == ['GL-01', 'GL-02']:
+                dialog._stop()
+                self.c._batch_checkpoint()
+            return {'gl_stato': DONE, 'longitude': 10.2, 'latitude': 46.05}
+
+        with patch.object(self.c, '_run_specimen_batch_record', side_effect=analyse):
+            dialog._start()
+            for _ in range(10):
+                APP.processEvents()
+                if not dialog.running:
+                    break
+            self.assertFalse(dialog.running)
+            self.assertEqual([feature['gl_stato'] for feature in layer.getFeatures()], [DONE, READY, READY])
+            dialog._start()
+            for _ in range(10):
+                APP.processEvents()
+                if not dialog.running:
+                    break
+        self.assertEqual([feature['gl_stato'] for feature in layer.getFeatures()], [DONE, DONE, DONE])
+        self.assertEqual(handled, ['GL-01', 'GL-02', 'GL-02', 'GL-03'])
+
+    def test_batch_previews_then_commits_or_discards_rank_one(self):
+        from geolichen.gui.specimen_batch_dialog import SpecimenBatchDialog
+        from geolichen.services.specimen_table_service import DONE, REVIEW, SpecimenTableService
+
+        layer = SpecimenTableService().write([
+            {'gl_id': 'GL-01', 'gl_stato': REVIEW, 'localita': 'Test',
+             'gl_dettaglio': 'Né comune né località hanno prodotto un risultato'},
+            {'gl_id': 'GL-02', 'gl_stato': REVIEW, 'localita': 'Test',
+             'gl_dettaglio': 'Né comune né località hanno prodotto un risultato'},
+            {'gl_id': 'GL-03', 'gl_stato': REVIEW, 'localita': 'Test',
+             'gl_import_note': 'Coordinate originali presenti'},
+        ], Path(TEMP) / 'batch-review-timer.gpkg')
+        QgsProject.instance().addMapLayer(layer)
+        dialog = SpecimenBatchDialog(self.c, layer, self.iface.mainWindow())
+        self.c._batch_dialog = dialog
+        result = {'gl_stato': DONE, 'longitude': 10.2, 'latitude': 46.05, 'incertezza_gbif_m': 50}
+        with patch.object(self.c, '_run_specimen_batch_record', return_value=result) as run:
+            dialog._start()
+            APP.processEvents()
+            self.assertEqual(dialog.total, 2)
+            self.assertEqual(dialog.seconds_left, 5)
+            self.assertEqual(layer.getFeature(1)['longitude'], NULL)
+            for _ in range(5):
+                dialog._tick_review()
+            self.assertEqual(layer.getFeature(1)['gl_stato'], DONE)
+            self.assertEqual(dialog.seconds_left, 5)
+            dialog._discard()
+            self.assertFalse(dialog.running)
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(layer.getFeature(2)['gl_stato'], REVIEW)
+        self.assertEqual(layer.getFeature(2)['longitude'], NULL)
+        self.assertIn('scartato', layer.getFeature(2)['gl_dettaglio'])
+        self.assertEqual(layer.getFeature(3)['gl_import_note'], 'Coordinate originali presenti')
+
+    def test_batch_requires_geographic_agreement_and_checks_routes(self):
+        from geolichen.services.geocoding_service import GeocodingResult
+        from geolichen.services.herbarium_transcription_service import search_references
+        from geolichen.services.specimen_batch_service import choose_locality, locality_preflight
+
+        self.assertIn('Passo Pordoi', search_references('Italia, Trentino: Dolomiten, Pordoi-Joch'))
+        self.assertEqual(search_references('am Steig von der Marga Patascos zum Rifugio Pancugolo'),
+                         ['Malga Patascos', 'Rifugio Pancugolo'])
+        self.assertEqual(search_references('secus viam inter refugia „Stella alpina" et „Lisone"'),
+                         ['Stella alpina', 'Lisone'])
+        self.assertTrue(locality_preflight('Trentino'))
+        candidate = {'text': 'Passo Rolle', 'center': [11.8, 46.3], 'place_type': ['poi'],
+                     'properties': {'county': 'Provincia di Trento', 'state': 'Trentino – Alto Adige'}}
+        result = GeocodingResult(ok=True, feature=candidate, candidates=[candidate])
+        self.assertIsNotNone(choose_locality(result, 'Passo Rolle, Trentino', '')[0])
+        self.assertIsNone(choose_locality(result, 'Passo Rolle, Veneto', '')[0])
+        self.assertIsNone(choose_locality(result, 'Pendici di Passo Rolle, Trentino', '')[0])
+        accepted, detail = choose_locality(result, 'sentiero tra Passo Rolle e Rifugio Colverde', '')
+        self.assertIsNone(accepted)
+        self.assertIn('Passo Rolle e Rifugio Colverde', detail)
 
     def test_ui_sections_and_existing_bindings(self):
         self.assertFalse(hasattr(self.dock, 'btnConfirmPoint'))
@@ -132,8 +481,7 @@ class InterfaceRegression(unittest.TestCase):
             (self.dock.cmbGeologyLayer, self.dock.geologyBox),
             (self.dock.cmbSoilLayer, self.dock.soilBox),
             (self.dock.cmbTreesLayer, self.dock.treesBox),
-            (self.dock.lstAccessibilityLayers, self.dock.accessibilityBox),
-            (self.dock.cmbVegetationBeltLayer, self.dock.vegetationBox),
+            (self.dock.cmbFitoclimateLayer, self.dock.fitoclimateBox),
             (self.dock.lstDemLayers, self.dock.demBox),
         ]:
             self.assertTrue(box.isAncestorOf(widget))
@@ -155,8 +503,11 @@ class InterfaceRegression(unittest.TestCase):
         self.dock.set_status('Tabella: ' + long_name + ' • 1 riga selezionata — pronto per l’analisi')
         self.dock.setFloating(True)
         self.dock.show()
+        status = self.dock.onlineLayerStatus['trails']
+        status.setText('Non riuscito')
         for expanded in (False, True):
             self.dock.configurationSection.setExpanded(expanded)
+            self.dock.localInputsSection.setExpanded(expanded)
             self.dock.manualGeometrySection.setExpanded(expanded)
             self.dock.italicSection.setExpanded(expanded)
             for width in (420, 520, 800):
@@ -168,6 +519,8 @@ class InterfaceRegression(unittest.TestCase):
                     self.assertEqual(self.dock.width(), width)
                     self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
                     self.assertLessEqual(scroll.widget().width(), scroll.viewport().width())
+                    if expanded:
+                        self.assertGreaterEqual(status.width(), status.fontMetrics().horizontalAdvance(status.text()))
 
     def prepare_map_choice(self):
         from qgis.gui import QgsMapToolPan
@@ -215,6 +568,40 @@ class InterfaceRegression(unittest.TestCase):
         self.assertEqual(self.records.getFeature(self.feature.id())['longitude'], NULL)
         self.assertIsNone(self.c.confirmed_results_layer_id)
         self.assertTrue(self.dock.btnAutomaticPoint.isEnabled())
+
+    def test_step_by_step_searches_locality_from_the_selected_row(self):
+        self.assertIsNone(self.c.search_extent)
+        with patch('geolichen.controllers.plugin_controller.EcologicalPointChoiceDialog.exec',
+                   return_value=QDialog.DialogCode.Accepted) as choose_point:
+            boundary = self.automatic_analysis(80, self.dock.btnHabitatSuitability.click)
+        choose_point.assert_called_once()
+        self.assertTrue(self.c.search_extent.equals(boundary))
+        self.assertIsNotNone(self.c.current_suitability_result)
+        self.assertIsNotNone(self.c.confirm_point_tool)
+        self.assertEqual(self.records.getFeature(self.feature.id())['longitude'], NULL)
+
+    def test_step_by_step_locality_cancellation_skips_ranking(self):
+        with patch.object(self.c.geocoding_service, 'geocode_prefer_municipality', return_value=None), \
+             patch.object(self.c, '_select_geocoding_candidate_if_needed', return_value=None) as choose, \
+             patch.object(self.c, 'find_habitat_suitability_point') as rank:
+            self.dock.btnHabitatSuitability.click()
+        choose.assert_called_once()
+        rank.assert_not_called()
+        self.assertIsNone(self.c.search_extent)
+        self.assertIn('Selezione località annullata', self.dock.lblOperationalStatus.text())
+        self.assertTrue(self.dock.btnHabitatSuitability.isEnabled())
+
+    def test_step_by_step_keeps_the_current_manual_buffer(self):
+        area = metric_buffer(80)
+        with patch.object(self.c.italic_service, 'fetch_profile', return_value=copy.deepcopy(PROFILE)):
+            self.assertTrue(self.c._analyze_manual_boundary(self.feature, area, 80))
+        with patch.object(self.c, 'analyze_selected_record') as search, \
+             patch('geolichen.controllers.plugin_controller.EcologicalPointChoiceDialog.exec',
+                   return_value=QDialog.DialogCode.Rejected):
+            self.dock.btnHabitatSuitability.click()
+        search.assert_not_called()
+        self.assertTrue(self.c.search_extent.equals(area))
+        self.assertIsNotNone(self.c.current_suitability_result)
 
     def test_manual_choice_next_starts_indexed_capture(self):
         previous, selected = self.prepare_map_choice()
@@ -375,6 +762,40 @@ class InterfaceRegression(unittest.TestCase):
         self.assertIsNone(self.c.current_selected_candidate)
         self.assertIsNone(self.c.confirmed_results_layer_id)
         self.assertEqual(self.records.getFeature(self.feature.id())['longitude'], NULL)
+
+    def test_analysis_restarts_from_an_unconfirmed_candidate_editor(self):
+        from geolichen.gui.confirm_point_dialog import ConfirmPointDialog
+        original_show = ConfirmPointDialog.show
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic):
+                _, selected = self.prepare_map_choice()
+                previous = self.c.current_suitability_result
+                button = self.dock.btnAutomaticPoint if automatic else self.dock.btnHabitatSuitability
+
+                def open_editor(dialog):
+                    original_show(dialog)
+
+                    def restart():
+                        button.click()
+                        if dialog.isVisible():
+                            dialog.reject()
+
+                    QTimer.singleShot(0, restart)
+
+                with patch.object(ConfirmPointDialog, 'show', open_editor), \
+                     patch.object(self.c, '_prompt_candidate_use', return_value='use'), \
+                     patch.object(self.c, 'analyze_selected_record', return_value=True), \
+                     patch('geolichen.controllers.plugin_controller.EcologicalPointChoiceDialog.exec',
+                           return_value=QDialog.DialogCode.Rejected):
+                    self.c.confirm_point_tool.canvasClicked.emit(selected['point'], Qt.MouseButton.LeftButton)
+                    APP.processEvents()
+                self.assertFalse(self.c._candidate_dialog_busy)
+                self.assertIsNot(self.c.current_suitability_result, previous)
+                self.assertIsNone(self.c._candidate_dialog)
+                self.assertTrue(button.isEnabled())
+                row = self.records.getFeature(self.feature.id())
+                self.assertEqual(row['longitude'] == NULL, not automatic)
+        self.assertFalse(self.errors, self.errors)
 
     def test_manual_choice_record_switch_during_rank_prompt_blocks_editor(self):
         _, selected = self.prepare_map_choice()
@@ -570,17 +991,36 @@ class InterfaceRegression(unittest.TestCase):
         build.assert_not_called()
         self.assertIsNone(self.c.search_extent)
 
-    def test_accessibility_only_lists_usable_line_layers(self):
-        line = QgsVectorLayer('LineString?crs=EPSG:4326', 'Usable trails', 'memory')
-        polygon = QgsVectorLayer('Polygon?crs=EPSG:4326', 'Soil polygons', 'memory')
-        QgsProject.instance().addMapLayer(line)
-        QgsProject.instance().addMapLayer(polygon)
-        items = self.c._accessibility_layer_items()
-        self.assertIn(line.name(), items)
-        self.assertNotIn(polygon.name(), items)
-        self.assertNotIn(self.records.name(), items)
-        self.dock.populate_accessibility_layer_list([(line.name(), True)])
-        self.assertEqual(self.c._selected_accessibility_layers(), [line])
+    def test_polygon_area_uses_selected_features_and_keeps_search_separate(self):
+        from geolichen.services.search_area_service import SearchAreaService
+
+        project = QgsProject.instance()
+        old_area = self.c.area_data_service.area()
+        self.addCleanup(project.removeEntry, 'GeoLichen', 'search_polygon_mode')
+        self.addCleanup(project.removeEntry, 'GeoLichen', 'search_boundary_layer')
+        layer = QgsVectorLayer('Polygon?crs=EPSG:4326', 'Confini del parco', 'memory')
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(QgsGeometry.fromWkt('POLYGON ((10 46, 11 46, 10 47, 10 46))'))
+        other = QgsFeature(layer.fields())
+        other.setGeometry(metric_buffer(200))
+        success, added = layer.dataProvider().addFeatures([feature, other])
+        self.assertTrue(success)
+        QgsProject.instance().addMapLayer(layer)
+        layer.selectByIds([added[0].id()])
+        self.dock.cmbSearchArea.setCurrentText(SearchAreaService.POLYGON_AREA_NAME)
+        self.dock.cmbSearchBoundaryLayer.setCurrentIndex(self.dock.cmbSearchBoundaryLayer.findData(layer.id()))
+        self.c._configure_locality_search()
+        service = self.c.geocoding_service
+        self.assertFalse(service.auto_expand)
+        self.assertTrue(service._within_search_polygon({'center': [10.1, 46.1]}))
+        self.assertFalse(service._within_search_polygon({'center': [10.8, 46.8]}))
+        current_area = self.c.area_data_service.area()
+        self.assertEqual(current_area.asWkt() if current_area is not None else None,
+                         old_area.asWkt() if old_area is not None else None)
+        self.dock.cmbOnlineAreaLayer.setCurrentIndex(self.dock.cmbOnlineAreaLayer.findData(layer.id()))
+        self.c._use_online_area_layer()
+        self.assertEqual(self.c.area_data_service.area().asWkt(), feature.geometry().asWkt())
+        self.assertFalse(hasattr(self.dock, 'accessibilityBox'))
 
     def test_osm_trail_geometry_is_used_by_actual_accessibility_distance_engine(self):
         from geolichen.services.osm_trail_service import OsmTrailResult
@@ -590,10 +1030,28 @@ class InterfaceRegression(unittest.TestCase):
                 {'lon': 10.199, 'lat': 46.05}, {'lon': 10.201, 'lat': 46.05}]}]}
         layer, count, warning = self.c.osm_trail_service._parse_to_layer(payload)
         self.dock.chkUseOsmTrails.setChecked(True)
-        with patch.object(self.c.osm_trail_service, 'fetch', return_value=OsmTrailResult(
-                success=True, layer=layer, feature_count=count)):
+        self.c.area_data_service.set_area(metric_buffer(500),QgsCoordinateReferenceSystem('EPSG:4326'))
+        self.c.area_data_service.publish('trails',layer)
+        engine_type = type(self.c.habitat_suitability_service)
+        find = engine_type.find_best_point
+        calls = []
+        def rank(engine, *args, **kwargs):
+            calls.append(kwargs)
+            return find(engine, *args, **kwargs)
+        with patch.object(self.c.osm_trail_service,'fetch') as fetch, \
+             patch.object(engine_type, 'find_best_point', new=rank):
+            self.c.performance_service.clear()
             self.c.find_habitat_suitability_point()
+        fetch.assert_not_called()
+        self.assertEqual(calls[0]['trail_layers'], [layer])
+        self.assertNotIn('trail_layer', calls[0])
         self.assertFalse(self.errors, self.errors)
+        timings = {row['operation']: row for row in self.c.performance_service.records}
+        self.assertEqual(timings['ecologia_indice_sentieri']['details']['elementi_indicizzati'], 1)
+        self.assertIn('ecologia_campionamento_e_punteggi', timings)
+        self.assertIn('ecologia_incertezza', timings)
+        self.assertLessEqual(timings['ecologia_incertezza']['duration_s'],
+                             timings['calcolo_ecologico']['duration_s'])
         self.assertIs(self.c.current_osm_trail_layer, layer)
         engine = self.c.habitat_suitability_service
         contexts = engine._prepare_accessibility_contexts_v293([layer], self.c.search_extent)
@@ -601,31 +1059,130 @@ class InterfaceRegression(unittest.TestCase):
         self.assertIsNotNone(nearest)
         self.assertLess(nearest['distance_m'], 1)
         self.assertEqual(nearest['osm_id'], 12345)
-        self.assertEqual(self.c.current_suitability_result['osm_trails_notice'], '')
+        self.assertIn('Nessuna richiesta'.lower(), self.c.current_suitability_result['osm_trails_notice'].lower())
         self.assertIn('pedonali/equestri: 1', self.dock.lblOsmTrailsInfo.text())
         self.dock.set_status('Snap → candidato di prova')
         self.assertIn('pedonali/equestri: 1', self.dock.lblOsmTrailsInfo.text())
         self.c._clear_osm_trails()
         self.assertEqual(self.dock.lblOsmTrailsInfo.text(), '')
 
-    def test_osm_failure_does_not_leave_previous_trails_or_hide_warning(self):
+    def test_buffer_trails_are_prepared_with_automatic_and_manual_geometry(self):
         from geolichen.services.osm_trail_service import OsmTrailResult
+
+        project = QgsProject.instance()
+        self.addCleanup(project.clear)
+        self.dock.cmbOsmTrailMode.setCurrentIndex(self.dock.cmbOsmTrailMode.findData('buffer'))
+        self.dock.chkUseOsmTrails.setChecked(True)
+        self.assertFalse(self.dock.chkAreaTrails.isEnabled())
+        self.assertEqual(project.readEntry('GeoLichen', 'osm_trail_mode')[0], 'buffer')
+        payload = {'elements': [{'type': 'way', 'id': 64, 'tags': {'highway': 'path'},
+                                'geometry': [{'lon': 10.198, 'lat': 46.05}, {'lon': 10.202, 'lat': 46.05}]}]}
+
+        def fetch(geometry, crs, *, feedback):
+            layer, count, warning = self.c.osm_trail_service._parse_to_layer(payload, geometry)
+            return OsmTrailResult(success=True, layer=layer, feature_count=count, warning=warning)
+
+        with patch.object(self.c.osm_trail_service, 'fetch', side_effect=fetch) as download:
+            automatic = self.automatic_analysis(80)
+            self.assertEqual(download.call_count, 1)
+            self.assertTrue(download.call_args.args[0].equals(automatic))
+            layer = self.c.current_osm_trail_layer
+            layer_id = layer.id()
+            self.assertIn('Buffer coperto', self.dock.lblOsmCoverage.text())
+            ranking = self.c.find_habitat_suitability_point()
+            self.assertEqual(download.call_count, 1)
+            self.assertTrue(any(row['env']['trail_dist_m'] is not None for row in ranking['features']))
+
+            manual = metric_buffer(120)
+            with patch.object(self.c.italic_service, 'fetch_profile', return_value=copy.deepcopy(PROFILE)):
+                self.assertTrue(self.c._analyze_manual_boundary(self.feature, manual, 120))
+            self.assertEqual(download.call_count, 2)
+            self.assertTrue(download.call_args.args[0].equals(manual))
+            self.assertIsNone(project.mapLayer(layer_id))
+            self.c.find_habitat_suitability_point()
+            self.assertEqual(download.call_count, 2)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_buffer_trail_error_allows_analysing_and_retrying_without_area(self):
+        from geolichen.services.osm_trail_service import OsmTrailResult
+
+        self.addCleanup(QgsProject.instance().clear)
+        self.automatic_analysis(80)
+        self.dock.cmbOsmTrailMode.setCurrentIndex(self.dock.cmbOsmTrailMode.findData('buffer'))
+        with patch.object(self.c.osm_trail_service, 'fetch', return_value=OsmTrailResult(
+                success=False, error='HTTP 502 di prova')) as download:
+            self.dock.chkUseOsmTrails.setChecked(True)
+            self.assertFalse(self.dock.btnRetryBufferTrails.isHidden())
+            self.assertIn('HTTP 502 di prova', self.dock.lblOsmTrailsInfo.text())
+            ranking = self.c.find_habitat_suitability_point()
+            self.assertIn('prosegue senza', ranking['osm_trails_notice'])
+            self.assertEqual(download.call_count, 1)
+            self.dock.btnRetryBufferTrails.click()
+            self.assertEqual(download.call_count, 2)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_analysis_click_during_buffer_download_leaves_cancellation_responsive(self):
+        from geolichen.services.osm_trail_service import OsmTrailResult
+
+        self.addCleanup(QgsProject.instance().clear)
+        self.automatic_analysis(80)
+        self.dock.cmbOsmTrailMode.setCurrentIndex(self.dock.cmbOsmTrailMode.findData('buffer'))
+
+        def cancel_during_analysis(geometry, crs, *, feedback):
+            self.assertTrue(self.c._preparing_buffer_trails)
+            self.assertIsNone(self.c.analyze_selected_record())
+            self.assertIsNone(self.c.find_habitat_suitability_point())
+            self.assertIn('Attendi la preparazione', self.dock.lblOperationalStatus.text())
+            self.assertFalse(self.errors, self.errors)
+            feedback.cancel()
+            return OsmTrailResult(success=False)
+
+        with patch.object(self.c.osm_trail_service, 'fetch', side_effect=cancel_during_analysis):
+            self.dock.chkUseOsmTrails.setChecked(True)
+
+        self.assertFalse(self.c._preparing_buffer_trails)
+        self.assertIn('annullato', self.dock.lblOsmTrailsInfo.text())
+        self.assertFalse(self.dock.btnRetryBufferTrails.isHidden())
+        self.assertTrue(self.c.find_habitat_suitability_point()['features'])
+
+    def test_missing_aoi_does_not_reuse_previous_trails_or_download_implicitly(self):
         self.automatic_analysis(80)
         self.dock.chkUseOsmTrails.setChecked(True)
-        old = QgsVectorLayer('LineString?crs=EPSG:4326', 'Previous OSM trails', 'memory')
-        QgsProject.instance().addMapLayer(old)
-        old_id = old.id()
-        self.c.current_osm_trail_layer = old
-        with patch.object(self.c.osm_trail_service, 'fetch', return_value=OsmTrailResult(
-                success=False, error='Test timeout')):
-            self.c.find_habitat_suitability_point()
+        old=QgsVectorLayer('LineString?crs=EPSG:4326','Previous OSM trails','memory')
+        QgsProject.instance().addMapLayer(old);old_id=old.id()
+        self.c.current_osm_trail_layer=old
+        QgsProject.instance().removeEntry('GeoLichen','online_area_wkt')
+        with patch.object(self.c.osm_trail_service,'fetch') as fetch:
+            result = self.c.find_habitat_suitability_point()
+        fetch.assert_not_called()
         self.assertFalse(self.errors, self.errors)
         self.assertIsNone(self.c.current_osm_trail_layer)
         self.assertIsNone(QgsProject.instance().mapLayer(old_id))
-        self.assertIn('Test timeout', self.c.current_suitability_result['osm_trails_notice'])
-        self.assertIn('Test timeout', self.dock.lblOsmTrailsInfo.text())
-        self.dock.set_status('Pronto per la scelta del candidato')
-        self.assertIn('Test timeout', self.dock.lblOsmTrailsInfo.text())
+        self.assertTrue(result['features'])
+        self.assertTrue(all(row['env']['trail_dist_m'] is None for row in result['features']))
+        self.assertIn('area di interesse',self.dock.lblOsmTrailsInfo.text())
+        self.assertIn('prosegue senza', result['osm_trails_notice'])
+
+    def test_outside_trail_area_does_not_use_local_lines(self):
+        self.automatic_analysis(80)
+        self.c.area_data_service.set_area(metric_buffer(20), QgsCoordinateReferenceSystem('EPSG:4326'))
+        stale = QgsVectorLayer('LineString?crs=EPSG:4326', 'Sentieri dell’area', 'memory')
+        self.c.area_data_service.publish('trails', stale)
+        local = QgsVectorLayer('LineString?crs=EPSG:4326', 'Sentieri locali', 'memory')
+        feature = QgsFeature(local.fields())
+        feature.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(10.199, 46.05), QgsPointXY(10.201, 46.05)]))
+        local.dataProvider().addFeatures([feature])
+        local.updateExtents()
+        QgsProject.instance().addMapLayer(local)
+        self.dock.chkUseOsmTrails.setChecked(True)
+        with patch.object(self.c.osm_trail_service, 'fetch') as fetch:
+            result = self.c.find_habitat_suitability_point()
+        fetch.assert_not_called()
+        self.assertFalse(self.errors, self.errors)
+        self.assertIn('Il buffer esce', result['osm_trails_notice'])
+        self.assertIn('prosegue senza', result['osm_trails_notice'])
+        self.assertTrue(all(row['env']['trail_dist_m'] is None for row in result['features']))
+        self.assertIsNone(self.c.current_osm_trail_layer)
 
     def test_new_buffer_removes_only_temporary_osm_trails(self):
         self.bind_geometry(metric_buffer(80))
@@ -646,7 +1203,6 @@ class InterfaceRegression(unittest.TestCase):
         QgsProject.instance().addMapLayer(old)
         old_id = old.id()
         self.c.current_osm_trail_layer = old
-        self.dock.populate_accessibility_layer_list([(old.name(), True)])
         self.dock.chkUseOsmTrails.setChecked(False)
         with patch.object(self.c.osm_trail_service, 'fetch') as fetch:
             self.c.find_habitat_suitability_point()
@@ -655,19 +1211,21 @@ class InterfaceRegression(unittest.TestCase):
         self.assertIsNone(self.c.current_osm_trail_layer)
         self.assertIsNone(QgsProject.instance().mapLayer(old_id))
 
-    def test_manual_corridor_queries_the_current_buffer_for_osm_trails(self):
-        from geolichen.services.osm_trail_service import OsmTrailResult
+    def test_manual_corridor_uses_prepared_area_trails_without_new_request(self):
         self.automatic_analysis(80)
-        line = QgsGeometry.fromPolylineXY([QgsPointXY(10.199, 46.05), QgsPointXY(10.201, 46.05)])
-        corridor = line.buffer(.0001, 12)
-        self.bind_geometry(corridor, 'manual_line', 10)
+        line=QgsGeometry.fromPolylineXY([QgsPointXY(10.199,46.05),QgsPointXY(10.201,46.05)])
+        corridor=line.buffer(.0001,12)
+        self.bind_geometry(corridor,'manual_line',10)
+        self.c.area_data_service.set_area(metric_buffer(500),QgsCoordinateReferenceSystem('EPSG:4326'))
+        layer=QgsVectorLayer('LineString?crs=EPSG:4326','Prepared empty trails','memory')
+        self.c.area_data_service.publish('trails',layer)
         self.dock.chkUseOsmTrails.setChecked(True)
-        with patch.object(self.c.osm_trail_service, 'fetch', return_value=OsmTrailResult(
-                success=True, feature_count=0)) as fetch:
+        with patch.object(self.c.osm_trail_service,'fetch') as fetch:
             self.c.find_habitat_suitability_point()
-        self.assertFalse(self.errors, self.errors)
-        self.assertTrue(fetch.call_args.args[0].equals(corridor))
-        self.assertEqual(fetch.call_args.args[1].authid(), 'EPSG:4326')
+        fetch.assert_not_called()
+        self.assertFalse(self.errors,self.errors)
+        self.assertTrue(self.c.search_extent.equals(corridor))
+        self.assertIsNotNone(QgsProject.instance().mapLayer(layer.id()))
 
     def test_automatic_point_never_opens_manual_choice_prompts(self):
         with patch('geolichen.controllers.plugin_controller.EcologicalPointChoiceDialog') as intro, \
@@ -914,7 +1472,6 @@ class InterfaceRegression(unittest.TestCase):
 
     def test_reload_keeps_session_controls_in_memory(self):
         self.configure_source()
-        self.dock.txtGeocoderUrl.setText('http://localhost:2322/api/')
         self.dock.txtManualBuffer.setText('1100')
         self.dock.cmbSuitabilityView.setCurrentText('Entrambi')
         self.dock.chkUseOsmTrails.setChecked(False)
@@ -927,7 +1484,7 @@ class InterfaceRegression(unittest.TestCase):
         self.plugin.run()
         self.c = self.plugin.controller
         self.dock = self.plugin.dock
-        self.assertEqual(self.dock.txtGeocoderUrl.text(), 'http://localhost:2322/api/')
+        self.assertFalse(hasattr(self.dock, 'txtGeocoderUrl'))
         self.assertEqual(self.dock.txtManualBuffer.text(), '1100')
         self.assertEqual(self.dock.cmbSuitabilityView.currentText(), 'Entrambi')
         self.assertFalse(self.dock.chkUseOsmTrails.isChecked())
@@ -936,7 +1493,6 @@ class InterfaceRegression(unittest.TestCase):
         self.assertIs(self.c.input_layer, self.records)
 
     def test_upgrade_recovers_controls_from_pending_legacy_dock(self):
-        self.dock.txtGeocoderUrl.setText('http://localhost:2323/api/')
         self.dock.txtManualLineOffset.setText('400')
         self.plugin.unload()
         # Emulate a previous release whose unload did not save UI controls.
@@ -947,7 +1503,6 @@ class InterfaceRegression(unittest.TestCase):
         self.plugin.run()
         self.c = self.plugin.controller
         self.dock = self.plugin.dock
-        self.assertEqual(self.dock.txtGeocoderUrl.text(), 'http://localhost:2323/api/')
         self.assertEqual(self.dock.txtManualLineOffset.text(), '400')
 
     def add_second_record(self):
@@ -1103,6 +1658,754 @@ class InterfaceRegression(unittest.TestCase):
         self.assertIsNone(self.c.active_manual_capture_mode)
         self.assertTrue(boundary.equals(self.c.search_extent))
 
+    def manual_dem_fixture(self):
+        """Real numeric coverage/cache handling with an offline WCS fixture."""
+        import re
+        from urllib.parse import parse_qs, urlparse
+        from geolichen.services.tinitaly_dem_service import TinitalyDemService
+        downloads = []
+
+        def download(url, path, cancelled):
+            downloads.append(url)
+            subsets = parse_qs(urlparse(url).query)['subset']
+            east, north = [list(map(float, re.findall(r'[-\d.]+', value))) for value in subsets]
+            width, height = int((east[1] - east[0]) / 10), int((north[1] - north[0]) / 10)
+            dataset = gdal.GetDriverByName('GTiff').Create(str(path), width, height, 1, gdal.GDT_Float32)
+            dataset.SetGeoTransform((east[0], 10, 0, north[1], 0, -10))
+            dataset.SetProjection(QgsCoordinateReferenceSystem('EPSG:32632').toWkt())
+            dataset.GetRasterBand(1).SetNoDataValue(-9999)
+            dataset.GetRasterBand(1).Fill(1200)
+            dataset = None
+
+        service = TinitalyDemService(Path(TEMP) / self._testMethodName / 'dem-cache', download)
+        # Controller tests use small numeric rasters. The official ZIP, tile
+        # selection and persistent mosaic are exercised in regression_tinitaly.
+        service.fetch_official = service.fetch
+        self.c.tinitaly_dem_service = service
+        return service, downloads
+
+    def test_manual_point_prepares_dem_for_new_geometry_and_reuses_full_coverage(self):
+        self.automatic_analysis(150)
+        old_boundary = QgsGeometry(self.c.search_extent)
+        service, downloads = self.manual_dem_fixture()
+        self.dock.txtManualBuffer.setText('300')
+        self.c.manual_point_feature = self.feature
+        fetches = []
+
+        def fetch(geometry, crs, padding):
+            self.assertTrue(geometry.equals(self.c.search_extent))
+            self.assertFalse(geometry.equals(old_boundary))
+            self.assertEqual(self.c._analysis_record_key, (self.records.id(), self.feature.id()))
+            self.assertEqual(padding, 0.1)
+            result = service.fetch(geometry, crs, padding)
+            fetches.append(result)
+            return result
+
+        def profile(*args):
+            self.assertIsNotNone(self.c._tinitaly_layer)
+            return copy.deepcopy(PROFILE)
+
+        with patch.object(self.dock.cmbDemMode, 'currentData', return_value='automatic'), \
+             patch.object(self.c, '_fetch_tinitaly', side_effect=fetch), \
+             patch.object(self.c.italic_service, 'fetch_profile', side_effect=profile):
+            self.c._on_manual_map_point_clicked(QgsPointXY(10.215, 46.055), Qt.MouseButton.LeftButton)
+            self.assertTrue(self.c._ensure_tinitaly_dem(self.c.search_extent))
+        self.assertFalse(self.errors, self.errors)
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual([row['from_cache'] for row in fetches], [False, True])
+        self.assertIsNotNone(self.c.current_environment_result)
+        node = QgsProject.instance().layerTreeRoot().findLayer(self.c._tinitaly_layer.id())
+        self.assertFalse(node.itemVisibilityChecked())
+        self.assertTrue(self.c.search_extent.equals(self.c.manual_search_extent))
+        for field in ('longitude', 'latitude', 'quota_dem'):
+            self.assertEqual(self.records.getFeature(self.feature.id())[field], NULL)
+
+    def test_redefined_buffer_downloads_dem_for_new_center_and_larger_radius(self):
+        from qgis.PyQt.QtWidgets import QMessageBox
+        service, downloads = self.manual_dem_fixture()
+        with patch.object(self.dock.cmbDemMode, 'currentData', return_value='automatic'), \
+             patch.object(self.c, '_fetch_tinitaly', side_effect=service.fetch), \
+             patch.object(self.c.italic_service, 'fetch_profile', return_value=copy.deepcopy(PROFILE)), \
+             patch('geolichen.controllers.plugin_controller.QMessageBox.question',
+                   return_value=QMessageBox.StandardButton.Yes):
+            self.assertTrue(self.c._analyze_manual_boundary(self.feature, metric_buffer(100), 100))
+            first_path = self.c._tinitaly_layer.source()
+            self.c.redefine_buffer_feature = self.feature
+            self.c.redefine_buffer_radius_m = 400
+            self.c._on_redefine_buffer_clicked(QgsPointXY(10.23, 46.06), Qt.MouseButton.LeftButton)
+        self.assertFalse(self.errors, self.errors)
+        self.assertEqual(len(downloads), 2)
+        self.assertNotEqual(first_path, self.c._tinitaly_layer.source())
+        required = service.extent(self.c.search_extent, QgsCoordinateReferenceSystem('EPSG:4326'))
+        service.validate(self.c._tinitaly_layer.source(), required)
+        self.assertTrue(self.c.search_extent.equals(self.c.manual_search_extent))
+        self.assertIn('Buffer ridefinito', self.dock.lblOperationalStatus.text())
+
+    def test_manual_saved_dem_rejects_uncovered_buffer_without_auto_fallback(self):
+        service, downloads = self.manual_dem_fixture()
+        result = service.fetch(metric_buffer(100), QgsCoordinateReferenceSystem('EPSG:4326'))
+        QgsProject.instance().writeEntry('GeoLichen', 'manual_dem_path', result['path'])
+        new_boundary = metric_buffer(300, QgsPointXY(10.23, 46.06))
+        with patch.object(self.dock.cmbDemMode, 'currentData', return_value='manual'), \
+             patch.object(self.c, '_fetch_tinitaly') as fetch, \
+             patch.object(self.c.italic_service, 'fetch_profile') as profile, \
+             patch.object(self.c.environment_overlay_service, 'apply') as overlay:
+            self.assertFalse(self.c._analyze_manual_boundary(self.feature, new_boundary, 300))
+        fetch.assert_not_called()
+        profile.assert_not_called()
+        overlay.assert_not_called()
+        self.assertEqual(len(downloads), 1)
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn('non copre', self.errors[0])
+        self.assertTrue(self.c.search_extent.equals(new_boundary))
+        self.assertIsNone(self.c.current_environment_result)
+        self.assertIsNone(self.c.current_suitability_result)
+
+    def test_manual_corridor_cancelled_dem_keeps_area_and_stops_followup(self):
+        self.c.manual_line_feature = self.feature
+        self.c.manual_line_vertices = [QgsPointXY(10.2, 46.05), QgsPointXY(10.205, 46.052)]
+        self.dock.txtManualLineOffset.setText('100')
+        with patch.object(self.dock.cmbDemMode, 'currentData', return_value='automatic'), \
+             patch.object(self.c, '_fetch_tinitaly', side_effect=InterruptedError('Download DEM annullato.')) as fetch, \
+             patch.object(self.c.italic_service, 'fetch_profile') as profile, \
+             patch.object(self.c.environment_overlay_service, 'apply') as overlay, \
+             patch.object(self.c, 'find_habitat_suitability_point') as find:
+            self.c._finish_manual_line_capture()
+        fetch.assert_called_once()
+        find.assert_not_called()
+        profile.assert_not_called()
+        overlay.assert_not_called()
+        self.assertEqual(len(self.errors), 1)
+        self.assertEqual(self.c.search_geometry_mode, 'manual_line')
+        self.assertTrue(self.c.search_extent.equals(self.c.manual_search_extent))
+        self.assertIn('Area manuale conservata', self.dock.lblOperationalStatus.text())
+        self.assertIsNone(self.c.current_suitability_result)
+
+    def test_redefined_buffer_dem_failure_does_not_report_success(self):
+        from qgis.PyQt.QtWidgets import QMessageBox
+        self.bind_geometry(metric_buffer(100), mode='manual', radius=100)
+        self.c.redefine_buffer_feature = self.feature
+        self.c.redefine_buffer_radius_m = 300
+        with patch.object(self.dock.cmbDemMode, 'currentData', return_value='automatic'), \
+             patch.object(self.c, '_fetch_tinitaly', side_effect=OSError('HTTP 502')) as fetch, \
+             patch.object(self.c.italic_service, 'fetch_profile') as profile, \
+             patch('geolichen.controllers.plugin_controller.QMessageBox.question',
+                   return_value=QMessageBox.StandardButton.Yes):
+            self.c._on_redefine_buffer_clicked(QgsPointXY(10.23, 46.06), Qt.MouseButton.LeftButton)
+        fetch.assert_called_once()
+        profile.assert_not_called()
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn('Area manuale conservata', self.dock.lblOperationalStatus.text())
+        self.assertIsNone(self.c.current_environment_result)
+
+    def test_manual_buffer_local_mode_never_downloads_tinitaly(self):
+        with patch.object(self.dock.cmbDemMode, 'currentData', return_value='local'), \
+             patch.object(self.c, '_fetch_tinitaly') as fetch, \
+             patch.object(self.c.italic_service, 'fetch_profile', return_value=copy.deepcopy(PROFILE)):
+            self.assertTrue(self.c._analyze_manual_boundary(self.feature, metric_buffer(100), 100))
+        fetch.assert_not_called()
+        self.assertFalse(self.errors, self.errors)
+        self.assertIsNotNone(self.c.current_environment_result)
+
+    def test_fitoclimate_information_wraps_without_clipping(self):
+        self.dock.configurationSection.setExpanded(True)
+        self.dock.setFloating(True)
+        self.dock.show()
+        for width in (420,520):
+            self.dock.resize(width,900)
+            APP.processEvents();APP.processEvents()
+            label=self.dock.lblFitoclimateInfo
+            self.assertGreaterEqual(label.height(),label.heightForWidth(label.width()))
+            self.assertEqual(self.dock.widget().horizontalScrollBar().maximum(),0)
+
+    def test_area_sources_are_together_and_local_fields_remain_available(self):
+        from qgis.PyQt.QtWidgets import QGroupBox
+        self.assertFalse(hasattr(self.dock, 'cmbVegetationBeltField'))
+        self.assertTrue(self.dock.fitoclimateBox.isAncestorOf(self.dock.cmbFitoclimateLayer))
+        for widget in (self.dock.cmbDemMode, self.dock.chkUseOsmTrails,
+                       self.dock.cmbFitoclimateMode, self.dock.btnDownloadFitoclimateArea):
+            self.assertTrue(self.dock.onlineAreaBox.isAncestorOf(widget))
+        self.assertTrue(self.dock.localInputsSection.content.isHidden())
+        self.dock.localInputsSection.header.click()
+        self.assertFalse(self.dock.localInputsSection.content.isHidden())
+        boxes=[box for box in self.dock.findChildren(QGroupBox) if 'fitoclimatica' in box.title().lower()]
+        self.assertEqual(len(boxes),1)
+        self.assertEqual(self.dock.cmbFitoclimateMode.itemText(self.dock.cmbFitoclimateMode.findData('off')),
+                         'Layer locali già caricati')
+
+    def prepare_online_area_fixture(self, trail_error=None):
+        from regression_fitoclimate import collection
+        from regression_online_area import download_geolithology_fixture
+        from geolichen.services.fitoclimate_service import FitoclimateService
+        from geolichen.services.geolithology_service import GeolithologyService
+        from urllib.parse import parse_qs,urlparse
+        settings=QSettings()
+        saved={key:settings.value('geolichen/'+key,None) for key in ('dem_mode','fitoclimate_mode')}
+        def restore():
+            for key,value in saved.items():
+                if value is None:settings.remove('geolichen/'+key)
+                else:settings.setValue('geolichen/'+key,value)
+        self.addCleanup(QgsProject.instance().clear)
+        self.addCleanup(restore)
+        self.manual_dem_fixture()
+        def download(url,path,cancelled):
+            query=parse_qs(urlparse(url).query)
+            if query.get('resultType')==['hits']:
+                path.write_text('<wfs:FeatureCollection xmlns:wfs="http://www.opengis.net/wfs" numberOfFeatures="1"/>')
+            else:path.write_text(collection(list(map(float,query['bbox'][0].split(',')))))
+        self.c.fitoclimate_service=FitoclimateService(Path(TEMP)/self._testMethodName/'climate',download)
+        self.c.geolithology_service = GeolithologyService(download_geolithology_fixture,
+            cache_dir=Path(TEMP)/self._testMethodName/'geolithology')
+        self.c._online_area_crs=QgsCoordinateReferenceSystem('EPSG:4326')
+        self.c._online_area_selected(metric_buffer(600))
+        payload={'elements':[{'type':'way','id':123,'tags':{'highway':'path'},'geometry':[
+            {'lon':10.199,'lat':46.05},{'lon':10.201,'lat':46.05}]}]}
+        # Isolate each AOI test's trail cache key without contacting a server.
+        self.c.osm_trail_service.endpoint='https://fixture.invalid/'+self._testMethodName
+        self.c.osm_trail_service.endpoints=(self.c.osm_trail_service.endpoint,)
+        with patch.object(self.c.osm_trail_service,'_download',return_value=(
+                None if trail_error else payload,trail_error,self.c.osm_trail_service.endpoint)):
+            self.c._download_online_area()
+
+    def test_explicit_area_download_populates_temporary_layers_and_corresponding_fields(self):
+        local = QgsVectorLayer('Polygon?crs=EPSG:4326&field=d_macrocli:string&field=d_macrocl1:string'
+                               '&field=d_macrocl2:string', 'Carta fitoclimatica locale', 'memory')
+        QgsProject.instance().addMapLayer(local)
+        self.dock.cmbFitoclimateLayer.setCurrentIndex(self.dock.cmbFitoclimateLayer.findData(local.id()))
+        with patch.object(self.c, '_fetch_tinitaly', side_effect=AssertionError('DEM requested during area preparation')):
+            self.prepare_online_area_fixture()
+        self.assertFalse(self.errors,self.errors)
+        service=self.c.area_data_service
+        self.assertIsNone(service.layer('dem'))
+        self.assertNotIn('dem', self.dock.onlineLayerStatus)
+        trails=service.require('trails',metric_buffer(80))
+        climate=service.require('fitoclimate',metric_buffer(80))
+        lithology = service.require('geology', metric_buffer(80))
+        self.assertEqual(trails.providerType(),'memory')
+        self.assertEqual(climate.providerType(),'memory')
+        self.assertTrue(self.dock.chkUseOsmTrails.isChecked())
+        self.assertFalse(hasattr(self.dock, 'lstAccessibilityLayers'))
+        self.assertEqual(self.dock.cmbFitoclimateMode.currentData(), 'automatic')
+        self.assertIn('d_macrocl1', climate.fields().names())
+        self.assertEqual(self.dock.cmbFitoclimateLayer.currentData(), local.id())
+        self.bind_geometry(metric_buffer(80))
+        self.assertTrue(self.c._ensure_fitoclimate(self.c.search_extent))
+        self.assertIs(self.c._fitoclimate_layer, local)
+        self.assertEqual(self.dock.onlineLayerStatus['fitoclimate'].text(), 'Pronto')
+        self.assertEqual(self.dock.onlineLayerStatus['trails'].text(), 'Pronto')
+        self.assertEqual(self.dock.onlineLayerStatus['geology'].text(), 'Pronto')
+        self.assertEqual(self.c._environment_input('geology'), (lithology, 'descrizione'))
+        env = self.c.habitat_suitability_service._build_env_for_point(
+            QgsPointXY(10.2, 46.05), geology_layer=lithology, geology_field='descrizione')
+        self.assertEqual(env['rock_type'], 'siliceo')
+        self.assertEqual(env['rock_raw'], 'Graniti e granodioriti')
+        self.assertEqual(env['geology_source'], lithology.name())
+        self.assertEqual(env['geology_field'], 'descrizione')
+        self.assertIn('MASE', env['geology_attribution'])
+        local_geology = QgsVectorLayer('MultiPolygon?crs=EPSG:4326&field=LITOLOGIA:string',
+                                       'Geologia locale', 'memory')
+        QgsProject.instance().addMapLayer(local_geology)
+        self.dock.cmbGeologyLayer.setCurrentIndex(self.dock.cmbGeologyLayer.findData(local_geology.id()))
+        self.assertIs(self.c._environment_input('geology')[0], local_geology)
+        self.assertIn('priorità al layer locale', self.dock.onlineLayerStatus['geology'].text())
+        self.dock.cmbGeologyLayer.setCurrentIndex(0)
+        self.c.search_extent = metric_buffer(900)
+        self.assertEqual(self.c._environment_input('geology'), (None, None))
+        self.assertIn('Il buffer esce dall’area di interesse', self.c._geology_analysis_notice(None, None, {}))
+
+    def test_area_download_button_reflects_area_and_selection(self):
+        QgsProject.instance().removeEntry('GeoLichen', 'online_area_wkt')
+        self.addCleanup(QgsProject.instance().removeEntry, 'GeoLichen', 'online_area_wkt')
+        self.c._update_online_area_info()
+        self.assertFalse(self.dock.btnDownloadOnlineArea.isEnabled())
+        self.c.area_data_service.set_area(metric_buffer(600), QgsCoordinateReferenceSystem('EPSG:4326'))
+        self.c._update_online_area_info()
+        self.assertTrue(self.dock.btnDownloadOnlineArea.isEnabled())
+        for checkbox in self.dock.onlineAreaDownloads.values():
+            checkbox.setChecked(False)
+        self.assertFalse(self.dock.btnDownloadOnlineArea.isEnabled())
+        self.dock.chkAreaTrails.setChecked(True)
+        self.assertTrue(self.dock.btnDownloadOnlineArea.isEnabled())
+        self.assertEqual(self.dock.onlineLayerStatus['trails'].text(), 'Da scaricare')
+
+    def test_accessibility_download_toggle_skips_dresel_and_reuses_ready_trails(self):
+        settings = QSettings()
+        key = 'geolichen/download_dresel_trails'
+        self.addCleanup(settings.setValue, key, settings.value(key, True, type=bool))
+        self.assertTrue(self.dock.onlineAreaBox.isAncestorOf(self.dock.chkAreaTrails))
+        self.dock.chkAreaTrails.setChecked(False)
+        self.assertFalse(self.dock.chkAreaTrails.isChecked())
+        self.assertFalse(settings.value(key, type=bool))
+        with patch.object(self.c.osm_trail_service, 'fetch') as fetch:
+            self.prepare_online_area_fixture()
+        fetch.assert_not_called()
+        self.assertIsNone(self.c.area_data_service.layer('trails'))
+        self.assertIsNone(self.c.area_data_service.layer('dem'))
+        self.assertIsNotNone(self.c.area_data_service.layer('fitoclimate'))
+        self.assertEqual(self.dock.onlineLayerStatus['trails'].text(), 'Download disattivato')
+
+        self.dock.chkAreaTrails.setChecked(True)
+        self.assertTrue(self.dock.chkAreaTrails.isChecked())
+        self.prepare_online_area_fixture()
+        trails = self.c.area_data_service.layer('trails')
+        self.assertIsNotNone(trails)
+        self.dock.chkAreaFitoclimate.setChecked(False)
+        with patch.object(self.c.osm_trail_service, 'fetch') as fetch:
+            self.dock.btnDownloadOnlineArea.click()
+        fetch.assert_not_called()
+        self.dock.chkAreaTrails.setChecked(False)
+        self.assertTrue(self.dock.chkUseOsmTrails.isChecked())
+        self.assertIs(self.c._area_trails_for_analysis(metric_buffer(80)).layer, trails)
+        self.assertFalse(self.errors, self.errors)
+
+    def test_prepared_area_analysis_never_calls_download_clients_for_new_buffers(self):
+        self.prepare_online_area_fixture()
+        self.automatic_analysis(80)
+        with patch.object(self.c.tinitaly_dem_service,'fetch',side_effect=AssertionError('unexpected DEM download')), \
+             patch.object(self.c.fitoclimate_service,'fetch',side_effect=AssertionError('unexpected fitoclimate download')), \
+             patch.object(self.c.geolithology_service,'fetch',side_effect=AssertionError('unexpected geology download')), \
+             patch.object(self.c.osm_trail_service,'fetch',side_effect=AssertionError('unexpected trail download')):
+            result=self.c.find_habitat_suitability_point()
+        self.assertFalse(self.errors,self.errors)
+        self.assertIsNotNone(result)
+        climate = self.c.area_data_service.layer('fitoclimate')
+        self.assertIs(self.c._fitoclimate_layer, climate)
+        self.assertEqual([layer for layer in QgsProject.instance().mapLayers().values()
+                          if layer.customProperty('geolichen/fitoclimate', False)], [climate])
+        self.assertIn('fitoclima',result['layer'].fields().names())
+        self.assertTrue(any(row['env'].get('fitoclimate_label') == 'Temperato · criorotemperato'
+                            for row in result['features']))
+        geology = self.c.area_data_service.layer('geology')
+        self.assertEqual(result['best_env']['geology_source'], geology.name())
+        self.assertEqual(result['best_env']['geology_field'], 'descrizione')
+        self.assertIn('campo descrizione', self.dock.lblHabitatSuitability.text())
+
+    def test_prepared_mase_maps_reopen_from_disk_with_network_disabled(self):
+        self.prepare_online_area_fixture()
+        project = QgsProject.instance()
+        for role in ('fitoclimate', 'geology'):
+            project.removeMapLayer(self.c.area_data_service.layer(role).id())
+        self.dock.chkAreaTrails.setChecked(False)
+        self.dock.chkMaseOffline.setChecked(True)
+        self.assertTrue(project.readBoolEntry('GeoLichen','mase_offline',False)[0])
+        self.c._load_fitoclimate_settings()
+        self.assertTrue(self.dock.chkMaseOffline.isChecked())
+        with patch.object(self.c.fitoclimate_service, 'downloader',
+                          side_effect=AssertionError('Fitoclimate contacted the WFS')), \
+             patch.object(self.c.geolithology_service, 'downloader',
+                          side_effect=AssertionError('Geolithology contacted the WFS')):
+            self.dock.btnDownloadOnlineArea.click()
+        self.assertFalse(self.c._online_area_download_errors)
+        self.assertTrue(self.c.area_data_service.require('geology', metric_buffer(80))
+                        .customProperty('geolichen/from_archive'))
+        self.assertIsNotNone(self.c.area_data_service.require('fitoclimate', metric_buffer(80)))
+
+    def test_prepared_area_keeps_archived_trail_warning_visible(self):
+        self.c.area_data_service.set_area(metric_buffer(600),QgsCoordinateReferenceSystem('EPSG:4326'))
+        layer=QgsVectorLayer('LineString?crs=EPSG:4326','Archived area trails','memory')
+        layer.setCustomProperty('geolichen/osm_archive_warning','Archivio non aggiornato: fixture')
+        self.c.area_data_service.publish('trails',layer)
+        result=self.c._area_trails_for_analysis(metric_buffer(80))
+        self.assertIn('Archivio non aggiornato',result.warning)
+
+    def test_environment_archive_activates_and_reuses_all_three_sources(self):
+        from qgis.core import QgsVectorFileWriter
+
+        project = QgsProject.instance()
+        path = str(Path(TEMP) / 'environment archive.gpkg')
+        self.addCleanup(project.clear)
+        fields = {
+            'fitoclima': ('d_macrocli:string&field=d_macrocl1:string&field=d_macrocl2:string',
+                          ['macroclima temperato', 'oromediterraneo', 'orotemperato']),
+            'geologia': ('LITOLOGIA:string', ['granito']),
+            'suoli': ('PH_1M:double', [4.7]),
+        }
+        for index, (table, (schema, values)) in enumerate(fields.items()):
+            layer = QgsVectorLayer('Polygon?crs=EPSG:4326&field=' + schema, table, 'memory')
+            feature = QgsFeature(layer.fields())
+            feature.setGeometry(metric_buffer(200))
+            feature.setAttributes(values)
+            self.assertTrue(layer.dataProvider().addFeatures([feature])[0])
+            options = QgsVectorFileWriter.SaveVectorOptions()
+            options.driverName = 'GPKG'
+            options.layerName = table
+            if index:
+                options.actionOnExistingFile = QgsVectorFileWriter.CreateOrOverwriteLayer
+            result = QgsVectorFileWriter.writeAsVectorFormatV3(layer, path, project.transformContext(), options)
+            self.assertEqual(result[0], QgsVectorFileWriter.WriterError.NoError, result)
+        self.bind_geometry(metric_buffer(80))
+        with patch.object(self.c.fitoclimate_service, 'fetch') as fetch:
+            self.c._open_environment_archive(path)
+            archive_layer_id = self.c._fitoclimate_layer.id()
+            self.c._load_fitoclimate_settings()
+            self.assertTrue(self.c._ensure_fitoclimate(self.c.search_extent))
+            self.c._open_environment_archive(path)
+        fetch.assert_not_called()
+        self.assertEqual(self.c._fitoclimate_layer.id(), archive_layer_id)
+        self.assertEqual(self.dock.cmbFitoclimateMode.currentData(), 'archive')
+        self.assertFalse(self.dock.chkAreaFitoclimate.isEnabled())
+        self.assertEqual(self.dock.onlineLayerStatus['fitoclimate'].text(), 'Archivio locale')
+        geology, lithology_field = self.c._environment_input('geology')
+        soil, ph_field = self.c._environment_input('soil')
+        self.assertEqual(lithology_field, 'LITOLOGIA')
+        self.assertEqual(ph_field, 'PH_1M')
+        env = self.c.habitat_suitability_service._build_env_for_point(
+            QgsPointXY(10.2, 46.05), fitoclimate_layer=self.c._fitoclimate_layer,
+            geology_layer=geology, geology_field=lithology_field, soil_layer=soil, soil_field=ph_field)
+        self.assertEqual(env['fitoclimate_label'], 'Temperato · orotemperato')
+        self.assertEqual(env['rock_type'], 'siliceo')
+        self.assertAlmostEqual(env['soil_ph_num'], 4.7)
+        local = QgsVectorLayer('Polygon?crs=EPSG:4326&field=LITOLOGIA:string', 'Geologia locale', 'memory')
+        project.addMapLayer(local)
+        self.dock.cmbGeologyLayer.setCurrentIndex(self.dock.cmbGeologyLayer.findData(local.id()))
+        self.c._open_environment_archive(path)
+        self.assertIs(self.c._environment_input('geology')[0], local)
+        self.assertIs(self.c._environment_input('soil')[0], soil)
+
+    def test_national_archive_button_downloads_and_binds_both_layers_once(self):
+        from urllib.parse import parse_qs, urlsplit
+        from geolichen.controllers import plugin_controller
+        from geolichen.services.national_archive_service import NationalArchiveService
+
+        project = QgsProject.instance()
+        self.addCleanup(project.clear)
+        area = metric_buffer(120)
+        path = Path(TEMP) / 'national test' / 'carte nazionali.gpkg'
+
+        def download(url, output, cancelled, **kwargs):
+            query = parse_qs(urlsplit(url).query)
+            if 'returnCountOnly' in query:
+                result = {'count': 3}
+            elif 'returnIdsOnly' in query:
+                result = {'objectIds': [7, 7, 9], 'objectIdFieldName': NationalArchiveService.OID}
+            else:
+                ids = [7, 7] if query['where'][0].endswith('<= 7') else [9]
+                result = {'type': 'FeatureCollection', 'features': [{
+                    'type': 'Feature', 'geometry': json.loads(area.asJson()),
+                    'properties': {NationalArchiveService.OID: identifier, 'litologia': 'calcari'},
+                } for identifier in ids]}
+            output.write_text(json.dumps(result), encoding='utf-8')
+
+        downloader = unittest.mock.Mock(side_effect=download)
+        archive = NationalArchiveService(path, downloader=downloader)
+        self.assertFalse(path.exists())
+        with patch.object(plugin_controller, 'NationalArchiveService', return_value=archive) as factory, \
+             patch.object(NationalArchiveService, 'BATCH', 2):
+            factory.ATTRIBUTION = NationalArchiveService.ATTRIBUTION
+            self.dock.btnOpenNationalArchive.click()
+            self.assertFalse(self.errors, self.errors)
+            geology, field = self.c._environment_input('geology')
+            self.assertEqual(field, 'descrizione')
+            self.assertEqual(next(geology.getFeatures())[field], 'calcari')
+            self.assertEqual(geology.featureCount(), 3)
+            self.assertEqual(self.c._fitoclimate_layer.featureCount(), 5324)
+            self.assertTrue(self.dock.chkMaseOffline.isChecked())
+            project.removeEntry('GeoLichen', 'national_environment_archive')
+            self.dock.btnOpenNationalArchive.click()
+        self.assertFalse(self.errors, self.errors)
+        self.assertEqual(downloader.call_count, 4)
+        self.assertIs(self.c._environment_input('geology')[0], geology)
+        self.assertEqual(project.readEntry('GeoLichen', 'national_environment_archive')[0], str(path.resolve()))
+
+    def test_dem_fetch_does_not_depend_on_the_fitoclimate_area(self):
+        QgsProject.instance().removeEntry('GeoLichen','online_area_wkt')
+        area=metric_buffer(80);crs=QgsCoordinateReferenceSystem('EPSG:4326')
+        self.dock.cmbDemMode.setCurrentIndex(self.dock.cmbDemMode.findData('automatic'))
+        with patch.object(self.c.tinitaly_dem_service,'fetch_official', return_value={'from_cache': True}) as dem, \
+             patch.object(self.c.fitoclimate_service,'fetch') as climate:
+            self.c._fetch_tinitaly(area,crs,.1)
+            with self.assertRaisesRegex(ValueError,'Definisci prima'):self.c._fetch_fitoclimate(area,crs,.1)
+        dem.assert_called_once()
+        climate.assert_not_called()
+
+    def test_failed_area_trail_download_does_not_invent_an_empty_ready_layer(self):
+        self.prepare_online_area_fixture(trail_error='Dresel timeout fixture')
+        self.assertIsNone(self.c.area_data_service.layer('dem'))
+        self.assertIsNotNone(self.c.area_data_service.layer('fitoclimate'))
+        self.assertIsNone(self.c.area_data_service.layer('trails'))
+        self.assertIn('Dresel timeout fixture',self.dock.lblOperationalStatus.text())
+        self.assertEqual(self.dock.onlineLayerStatus['trails'].text(), 'Non riuscito')
+        self.assertIn('Dresel timeout fixture', self.dock.onlineLayerStatus['trails'].toolTip())
+        self.assertTrue(self.dock.btnPrintDownloadError.isEnabled())
+        from qgis.PyQt.QtWidgets import QPlainTextEdit
+        def verify_report(dialog):
+            report = dialog.findChild(QPlainTextEdit).toPlainText()
+            self.assertIn('Sentieri OSM', report)
+            self.assertIn('Dresel timeout fixture', report)
+        with patch.object(QDialog, 'exec', new=verify_report):
+            self.c._print_download_errors()
+        self.automatic_analysis(80)
+        self.dock.chkUseOsmTrails.setChecked(True)
+        with patch.object(self.c.osm_trail_service, 'fetch') as fetch:
+            result = self.c.find_habitat_suitability_point()
+        fetch.assert_not_called()
+        self.assertFalse(self.errors, self.errors)
+        self.assertTrue(result['features'])
+        self.assertIn('Scarica prima i sentieri OSM', result['osm_trails_notice'])
+        self.assertTrue(all(row['env']['trail_dist_m'] is None for row in result['features']))
+
+    def test_automatic_locality_archives_dem_when_buffer_is_created(self):
+        QgsProject.instance().removeEntry('GeoLichen', 'online_area_wkt')
+        service, downloads = self.manual_dem_fixture()
+        self.dock.cmbDemMode.setCurrentIndex(self.dock.cmbDemMode.findData('automatic'))
+        boundary = self.automatic_analysis(80)
+        self.assertTrue(downloads)
+        self.assertIsNone(self.c.area_data_service.layer('dem'))
+        raster = self.c._tinitaly_layer
+        path = Path(raster.source())
+        self.assertEqual(path.parent, service.cache_dir.resolve())
+        self.assertTrue(raster.isValid())
+        count = len(downloads)
+        self.assertTrue(self.c._ensure_tinitaly_dem(boundary))
+        self.assertEqual(len(downloads), count)
+        self.assertIs(self.c._tinitaly_layer, raster)
+        QgsProject.instance().clear()
+        self.assertTrue(path.is_file())
+
+    def test_cache_button_cancel_does_not_remove_any_file(self):
+        path=Path(TEMP)/'geolichen/photon_cache'/('d'*64+'.json')
+        path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'cached response')
+        with patch('geolichen.controllers.plugin_controller.CacheCleanupDialog.exec',return_value=QDialog.DialogCode.Rejected):
+            self.dock.btnClearDownloadCache.click()
+        self.assertTrue(path.exists())
+        self.assertTrue(self.dock.btnClearDownloadCache.isEnabled())
+
+    def test_cache_default_clears_responses_but_keeps_saved_data_and_analysis(self):
+        from geolichen.services.cache_cleanup_service import CacheCleanupService
+        response=Path(TEMP)/'geolichen/photon_cache'/('e'*64+'.json')
+        response.parent.mkdir(parents=True,exist_ok=True);response.write_bytes(b'cached response')
+        dem=Path(TEMP)/'geolichen/tinitaly_dem'/('e'*64+'.tif')
+        dem.parent.mkdir(parents=True,exist_ok=True);dem.write_bytes(b'not loaded automatic fixture')
+        archive=Path(TEMP)/'geolichen/confirmed_localities.json';archive.write_bytes(b'user-confirmed anchors')
+        result={'selection':{'selected_rank':1}}
+        self.c.current_suitability_result=result
+        def accepted(dialog):
+            self.assertFalse(dialog.includeDatasets.isChecked())
+            return QDialog.DialogCode.Accepted
+        with patch('geolichen.controllers.plugin_controller.CacheCleanupDialog.exec',new=accepted), \
+             patch.object(self.c.geocoding_service.client,'search') as search:
+            self.dock.btnClearDownloadCache.click()
+        search.assert_not_called()
+        self.assertFalse(response.exists());self.assertTrue(dem.exists());self.assertTrue(archive.exists())
+        self.assertIs(self.c.current_suitability_result,result)
+        self.assertFalse(self.records.isEditable())
+        self.assertIn('Cache svuotata',self.dock.lblOperationalStatus.text())
+
+    def test_cache_optional_datasets_keep_loaded_raster_manual_area_and_backoff(self):
+        import shutil
+        from geolichen.services import overpass_transport
+        original=self.add_dem('cache-protected-source',1234)
+        folder=Path(TEMP)/'geolichen/tinitaly_dem';folder.mkdir(parents=True,exist_ok=True)
+        loaded=folder/('f'*64+'.tif');shutil.copyfile(original.source(),loaded)
+        metadata=folder/('f'*64+'.json');metadata.write_bytes(b'coverage')
+        layer=QgsRasterLayer(str(loaded),'Protected downloaded raster')
+        self.assertTrue(layer.isValid());QgsProject.instance().addMapLayer(layer)
+        manual=folder/('c'*64+'.tif');manual.write_bytes(b'user-saved manual area')
+        QgsProject.instance().writeEntry('GeoLichen','manual_dem_path',str(manual))
+        unused=folder/('b'*64+'.tif');unused.write_bytes(b'unused automatic data')
+        backoff=copy.deepcopy(overpass_transport._busy_backoff)
+        def accepted(dialog):
+            dialog.includeDatasets.setChecked(True)
+            return QDialog.DialogCode.Accepted
+        with patch('geolichen.controllers.plugin_controller.CacheCleanupDialog.exec',new=accepted):
+            self.dock.btnClearDownloadCache.click()
+        self.assertTrue(loaded.exists());self.assertTrue(metadata.exists());self.assertTrue(manual.exists())
+        self.assertFalse(unused.exists());self.assertTrue(layer.isValid())
+        self.assertEqual(overpass_transport._busy_backoff,backoff)
+        self.assertIs(QgsProject.instance().mapLayer(layer.id()),layer)
+        self.assertAlmostEqual(self.c._sample_dem_layer_at_point(layer,QgsPointXY(10.2,46.05),QgsCoordinateReferenceSystem('EPSG:4326')),1234)
+
+    def test_cache_protection_includes_vrt_source_raster(self):
+        import shutil
+        original=self.add_dem('vrt-source',1234)
+        folder=Path(TEMP)/'geolichen/tinitaly_dem';folder.mkdir(parents=True,exist_ok=True)
+        source=folder/('a'*64+'.tif');shutil.copyfile(original.source(),source)
+        vrt=Path(TEMP)/'indirect-protected.vrt'
+        dataset=gdal.BuildVRT(str(vrt),[str(source)]);dataset=None
+        layer=QgsRasterLayer(str(vrt),'Indirect cached source')
+        self.assertTrue(layer.isValid());QgsProject.instance().addMapLayer(layer)
+        self.assertIn(str(source.resolve()),self.c._cache_protected_paths())
+
+    def test_cache_cleanup_is_blocked_during_download(self):
+        self.c._dem_download_busy=True
+        try:
+            with patch('geolichen.controllers.plugin_controller.CacheCleanupDialog.exec') as dialog:
+                self.dock.btnClearDownloadCache.click()
+            dialog.assert_not_called()
+            self.assertEqual(len(self.errors),1)
+        finally:
+            self.c._dem_download_busy=False
+
+    def test_cache_cleanup_cancelled_by_plugin_unload_removes_nothing(self):
+        path=Path(TEMP)/'geolichen/photon_cache'/('d'*64+'.json')
+        path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(b'cached response')
+        def closed(dialog):
+            self.c.cleanup()
+            return QDialog.DialogCode.Accepted
+        with patch('geolichen.controllers.plugin_controller.CacheCleanupDialog.exec',new=closed):
+            self.c._open_cache_cleanup()
+        self.assertTrue(path.exists())
+
+    def test_cache_dataset_opt_in_is_off_by_default(self):
+        from geolichen.gui.cache_cleanup_dialog import CacheCleanupDialog
+        from geolichen.services.cache_cleanup_service import CacheCleanupService
+        path=Path(TEMP)/'cache-dialog-fixture'
+        target=path/'geolichen/fitoclimate'/('a'*64+'.geojson')
+        target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(b'fixture')
+        service=CacheCleanupService(path)
+        dialog=CacheCleanupDialog(service.scan())
+        self.assertFalse(dialog.includeDatasets.isChecked())
+        self.assertEqual(dialog.selected_entries(),[])
+        self.assertFalse(dialog.clearButton.isEnabled())
+        dialog.includeDatasets.setChecked(True)
+        self.assertEqual(len(dialog.selected_entries()),1)
+        self.assertTrue(dialog.clearButton.isEnabled())
+        dialog.reject();dialog.deleteLater()
+        self.assertTrue(target.exists())
+
+    def test_prepared_fitoclimate_covers_manual_buffer_without_downloading_again(self):
+        self.prepare_online_area_fixture()
+        geometry = metric_buffer(200)
+        layer = self.c.area_data_service.layer('fitoclimate')
+        with patch.object(self.c, '_fetch_fitoclimate') as fetch, \
+             patch.object(self.c.italic_service, 'fetch_profile', return_value=copy.deepcopy(PROFILE)):
+            self.assertTrue(self.c._analyze_manual_boundary(self.feature, geometry, 200))
+            self.assertTrue(self.c._ensure_fitoclimate(geometry))
+        fetch.assert_not_called()
+        self.assertFalse(self.errors, self.errors)
+        self.assertIs(self.c._fitoclimate_layer, layer)
+        self.assertIn('d_macrocl1', layer.fields().names())
+        self.assertFalse(QgsProject.instance().layerTreeRoot().findLayer(layer.id()).itemVisibilityChecked())
+        self.assertTrue(geometry.equals(self.c.search_extent))
+        self.assertFalse(self.records.isEditable())
+
+    def test_missing_prepared_fitoclimate_stops_manual_corridor_without_retry(self):
+        self.c.manual_line_feature = self.feature
+        self.c.manual_line_vertices = [QgsPointXY(10.2,46.05), QgsPointXY(10.205,46.052)]
+        self.dock.txtManualLineOffset.setText('100')
+        with patch.object(self.dock.cmbFitoclimateMode, 'currentData', return_value='automatic'), \
+             patch.object(self.c.area_data_service, 'require', side_effect=ValueError('Scarica prima la carta fitoclimatica')) as require, \
+             patch.object(self.c, '_fetch_fitoclimate') as fetch, \
+             patch.object(self.c.italic_service, 'fetch_profile') as profile, \
+             patch.object(self.c, 'find_habitat_suitability_point') as find:
+            self.c._finish_manual_line_capture()
+        require.assert_called_once_with('fitoclimate', self.c.search_extent)
+        fetch.assert_not_called();profile.assert_not_called();find.assert_not_called()
+        self.assertEqual(len(self.errors),1)
+        self.assertIsNone(self.c._fitoclimate_layer)
+        self.assertTrue(self.c.search_extent.equals(self.c.manual_search_extent))
+        self.assertIn('carta fitoclimatica non pronta',self.dock.lblOperationalStatus.text())
+
+    def test_fitoclimate_changed_record_cannot_use_prepared_layer(self):
+        self.bind_geometry(metric_buffer(200))
+        climate = QgsVectorLayer('Polygon?crs=EPSG:4326&field=d_macrocl1:string', 'Fitoclima', 'memory')
+        def changed(*args):
+            self.c._analysis_record_key = ('other-source',99)
+            return climate
+        with patch.object(self.dock.cmbFitoclimateMode, 'currentData', return_value='automatic'), \
+             patch.object(self.c.area_data_service, 'require', side_effect=changed):
+            self.assertFalse(self.c._ensure_fitoclimate(self.c.search_extent))
+        self.assertIsNone(self.c._fitoclimate_layer)
+        self.assertEqual(len(self.errors),1)
+        self.assertIn('Record o area cambiati',self.errors[0])
+
+    def test_fitoclimate_manual_missing_file_never_falls_back_to_download(self):
+        self.bind_geometry(metric_buffer(200))
+        QgsProject.instance().writeEntry('GeoLichen','manual_fitoclimate_path','/private/absent-climate.geojson')
+        with patch.object(self.dock.cmbFitoclimateMode,'currentData',return_value='manual'), \
+             patch.object(self.c,'_fetch_fitoclimate') as fetch:
+            self.assertFalse(self.c._ensure_fitoclimate(self.c.search_extent))
+        fetch.assert_not_called()
+        self.assertEqual(len(self.errors),1)
+
+    def test_fitoclimate_manual_geopackage_supplies_belt_offline(self):
+        from qgis.core import QgsVectorFileWriter
+        from qgis.PyQt.QtWidgets import QFileDialog
+
+        project = QgsProject.instance()
+        self.addCleanup(project.removeEntry, 'GeoLichen', 'fitoclimate_mode')
+        self.addCleanup(project.removeEntry, 'GeoLichen', 'manual_fitoclimate_path')
+        path = str(Path(TEMP) / 'fitoclimate-offline.gpkg')
+        layer = QgsVectorLayer('Polygon?crs=EPSG:4326&field=d_macrocli:string&field=d_macrocl1:string'
+                               '&field=d_macrocl2:string', 'Carta fitoclimatica', 'memory')
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(metric_buffer(400))
+        feature.setAttributes(['macroclima temperato', 'oromediterraneo', 'orotemperato'])
+        self.assertTrue(layer.dataProvider().addFeatures([feature])[0])
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = 'GPKG'
+        result = QgsVectorFileWriter.writeAsVectorFormatV3(layer, path, project.transformContext(), options)
+        self.assertEqual(result[0], QgsVectorFileWriter.WriterError.NoError, result)
+
+        self.bind_geometry(metric_buffer(100))
+        with patch.object(QFileDialog, 'getOpenFileName', return_value=(path, '')), \
+             patch.object(self.dock.cmbFitoclimateMode, 'currentData', return_value='manual'), \
+             patch.object(self.c.fitoclimate_service, 'fetch', side_effect=AssertionError('unexpected network')):
+            self.c._choose_existing_fitoclimate_area()
+            self.assertTrue(self.c._ensure_fitoclimate(self.c.search_extent))
+        self.assertFalse(self.errors, self.errors)
+        environment = self.c.habitat_suitability_service._build_env_for_point(
+            QgsPointXY(10.2, 46.05), fitoclimate_layer=self.c._fitoclimate_layer)
+        self.assertEqual(environment['vegetation_belt'], 'orotemperato')
+        self.assertEqual(environment['fitoclimate_field'], 'd_macrocl2')
+
+    def test_fitoclimate_area_capture_cancel_does_not_change_search_geometry(self):
+        from qgis.gui import QgsMapToolPan
+        self.bind_geometry(metric_buffer(200))
+        previous = QgsMapToolPan(self.iface.canvas)
+        self.iface.canvas.setMapTool(previous)
+        geometry = QgsGeometry(self.c.search_extent)
+        self.c._start_fitoclimate_area_capture()
+        tool = self.c._fitoclimate_area_tool
+        self.assertIs(self.iface.canvas.mapTool(),tool)
+        tool.cancelled.emit()
+        self.assertIsNone(self.c._fitoclimate_area_tool)
+        self.assertIs(self.iface.canvas.mapTool(),previous)
+        self.assertTrue(geometry.equals(self.c.search_extent))
+
+    def test_fitoclimate_download_action_cancel_keeps_buffer_and_makes_no_request(self):
+        from qgis.PyQt.QtWidgets import QMessageBox
+        self.bind_geometry(metric_buffer(200))
+        self.c._fitoclimate_area_crs=QgsCoordinateReferenceSystem('EPSG:4326')
+        geometry=QgsGeometry(self.c.search_extent)
+        with patch('geolichen.controllers.plugin_controller.QMessageBox.question',
+                   return_value=QMessageBox.StandardButton.No), \
+             patch.object(self.c,'_fetch_fitoclimate') as fetch:
+            self.c._download_manual_fitoclimate_area(geometry)
+        fetch.assert_not_called()
+        self.assertTrue(geometry.equals(self.c.search_extent))
+
+    def test_fitoclimate_project_mode_wins_over_global_or_previous_dock_state(self):
+        settings=QSettings();key='geolichen/fitoclimate_mode'
+        previous=settings.value(key,None)
+        project_previous,project_existed=QgsProject.instance().readEntry('GeoLichen','fitoclimate_mode','')
+        try:
+            settings.setValue(key,'automatic')
+            QgsProject.instance().writeEntry('GeoLichen','fitoclimate_mode','manual')
+            self.c._load_fitoclimate_settings()
+            self.assertEqual(self.dock.cmbFitoclimateMode.currentData(),'manual')
+            self.assertFalse(self.dock.btnDownloadFitoclimateArea.isHidden())
+            self.dock.restore_session_state({'cmbFitoclimateMode':('combo','Disattivata')})
+            self.assertEqual(self.dock.cmbFitoclimateMode.currentData(),'manual')
+        finally:
+            if previous is None:settings.remove(key)
+            else:settings.setValue(key,previous)
+            if project_existed:QgsProject.instance().writeEntry('GeoLichen','fitoclimate_mode',project_previous)
+            else:QgsProject.instance().removeEntry('GeoLichen','fitoclimate_mode')
+
+    def test_fitoclimate_changed_geometry_cannot_use_prepared_layer(self):
+        self.bind_geometry(metric_buffer(200))
+        original=QgsGeometry(self.c.search_extent)
+        climate = QgsVectorLayer('Polygon?crs=EPSG:4326&field=d_macrocl1:string', 'Fitoclima', 'memory')
+        def changed(*args):
+            self.c.search_extent=metric_buffer(400)
+            return climate
+        with patch.object(self.dock.cmbFitoclimateMode,'currentData',return_value='automatic'), \
+             patch.object(self.c.area_data_service, 'require', side_effect=changed):
+            self.assertFalse(self.c._ensure_fitoclimate(original))
+        self.assertIsNone(self.c._fitoclimate_layer)
+        self.assertEqual(len(self.errors),1)
+
     def test_dictionary_italian_english_and_soil_ph(self):
         from geolichen.services.lithology_classifier_service import LithologyClassifierService
         classifier = LithologyClassifierService()
@@ -1146,6 +2449,146 @@ class InterfaceRegression(unittest.TestCase):
         self.assertEqual(environment['soil_ph_class'], 'acid')
         self.c.geology_group_service.ensure_group_field(geology)
         self.assertEqual(next(geology.getFeatures())['GRUPPO_LITO'], 'calcareo')
+
+    def add_environment_layer(self, name, columns, values):
+        layer = QgsVectorLayer('Polygon?crs=EPSG:4326', name, 'memory')
+        layer.dataProvider().addAttributes([QgsField(n, kind) for n, kind in columns])
+        layer.updateFields()
+        feature = QgsFeature(layer.fields()); feature.setAttributes(values)
+        feature.setGeometry(metric_buffer(200))
+        layer.dataProvider().addFeatures([feature]); layer.updateExtents()
+        QgsProject.instance().addMapLayer(layer)
+        return layer
+
+    def test_ambiguous_ph_requires_confirmation_before_any_geocoding(self):
+        layer = self.add_environment_layer('Soil methods', [('PH_H2O', FieldType.Double),
+            ('PH_CaCl2', FieldType.Double)], [5.6, 4.8])
+        self.dock.cmbSoilLayer.setCurrentText(layer.name())
+        self.assertEqual(self.dock.cmbSoilField.currentText(), '')
+        self.assertIn('Da confermare', self.dock.environmentFieldInfo['soil'].text())
+        with patch.object(self.c.geocoding_service, 'geocode_prefer_municipality') as lookup:
+            self.c.analyze_selected_record()
+        lookup.assert_not_called()
+        self.assertIn('Suolo', self.errors[-1])
+        self.dock.cmbSoilField.setCurrentText('PH_CaCl2')
+        self.assertTrue(self.c._require_environment_fields())
+        environment = self.c.habitat_suitability_service._build_env_for_point(
+            QgsPointXY(10.2, 46.05), soil_layer=layer, soil_field='PH_CaCl2')
+        self.assertEqual(environment['soil_ph_num'], 4.8)
+        self.assertEqual(environment['soil_ph_field'], 'PH_CaCl2')
+
+    def test_manual_soil_description_does_not_borrow_another_ph_column(self):
+        layer = self.add_environment_layer('Soil descriptions', [('SOIL_TYPE', FieldType.String),
+            ('PH_H2O', FieldType.Double)], ['Unità 5: sabbia', 5.6])
+        self.dock.cmbSoilLayer.setCurrentText(layer.name())
+        self.dock.cmbSoilField.setCurrentText('SOIL_TYPE')
+        environment = self.c.habitat_suitability_service._build_env_for_point(
+            QgsPointXY(10.2, 46.05), soil_layer=layer, soil_field='SOIL_TYPE')
+        self.assertIsNone(environment.get('soil_ph_num'))
+
+    def test_forest_polygon_is_reported_as_cover_and_not_as_substrate(self):
+        from geolichen.services.explainability_service import ExplainabilityService
+        forest = self.add_environment_layer('Bosco', [('TIP_RL', FieldType.String)], ['Lariceto'])
+        service = self.c.habitat_suitability_service
+        env = service._build_env_for_point(QgsPointXY(10.2, 46.05), trees_layer=forest, trees_field='TIP_RL')
+        self.assertIsNone(env['substrate'])
+        self.assertIsNone(env['forest_dist_m'])
+        self.assertEqual(ExplainabilityService()._diagnostic_items(env)[0], 'Copertura forestale (GIS): Lariceto')
+
+    def test_manual_environment_mapping_survives_real_project_write_and_reload(self):
+        layer = self.add_environment_layer('Project soil', [('PH_H2O', FieldType.Double),
+            ('PH_CaCl2', FieldType.Double)], [5.6, 4.8])
+        self.dock.cmbSoilLayer.setCurrentText(layer.name())
+        self.dock.cmbSoilField.setCurrentText('PH_CaCl2')
+        target = str(Path(TEMP) / 'environment-fields.qgs')
+        self.assertTrue(QgsProject.instance().write(target))
+        loaded = QgsProject()
+        self.assertTrue(loaded.read(target))
+        restored = loaded.mapLayer(layer.id())
+        self.assertIsNotNone(restored)
+        saved = json.loads(restored.customProperty('geolichen/environment_field/soil'))
+        self.assertEqual(saved['field'], 'PH_CaCl2')
+        self.assertEqual(saved['origin'], 'manual')
+        self.assertEqual(loaded.readEntry('GeoLichen', 'environment_layer/soil', '')[0], layer.id())
+        self.plugin.unload(); APP.processEvents()
+        import geolichen
+        self.plugin = geolichen.classFactory(self.iface); self.plugin.initGui(); self.plugin.run()
+        self.c = self.plugin.controller; self.dock = self.plugin.dock
+        self.assertEqual(self.dock.cmbSoilField.currentText(), 'PH_CaCl2')
+
+    def test_project_mapping_has_priority_over_old_session_controls(self):
+        first = self.add_environment_layer('Saved soil', [('PH_H2O', FieldType.Double)], [5.6])
+        other = self.add_environment_layer('Old soil', [('PH', FieldType.Double)], [7.2])
+        self.dock.cmbSoilLayer.setCurrentText(first.name())
+        state = {'cmbSoilLayer': ('source', other.id()), 'cmbSoilField': ('combo', 'PH')}
+        self.dock.restore_session_state(state)
+        self.c.restore_environment_session_state(state)
+        self.assertIs(self.c._selected_environment_layer('soil'), first)
+        self.assertEqual(self.dock.cmbSoilField.currentText(), 'PH_H2O')
+
+    def test_environment_mapping_restored_after_closing_and_reading_project(self):
+        layer = self.add_environment_layer('Reopened soil', [('PH_H2O', FieldType.Double),
+            ('PH_CaCl2', FieldType.Double)], [5.6, 4.8])
+        layer_id = layer.id()
+        self.dock.cmbSoilLayer.setCurrentText(layer.name())
+        self.dock.cmbSoilField.setCurrentText('PH_CaCl2')
+        target = str(Path(TEMP) / 'reopen-environment-fields.qgs')
+        self.assertTrue(QgsProject.instance().write(target))
+        self.plugin.unload(); APP.processEvents()
+        QgsProject.instance().clear()
+        self.assertTrue(QgsProject.instance().read(target))
+        import geolichen
+        self.plugin = geolichen.classFactory(self.iface); self.plugin.initGui(); self.plugin.run()
+        self.c = self.plugin.controller; self.dock = self.plugin.dock
+        self.assertEqual(self.c._selected_environment_layer('soil').id(), layer_id)
+        self.assertEqual(self.dock.cmbSoilField.currentText(), 'PH_CaCl2')
+
+    def test_same_named_environment_layers_and_fields_keep_separate_choices(self):
+        first = self.add_environment_layer('Duplicate geology', [('DESCRIPTION', FieldType.String)], ['limestone'])
+        second = self.add_environment_layer('Duplicate geology', [('DESCRIPTION', FieldType.String)], ['granite'])
+        combo = self.dock.cmbGeologyLayer
+        combo.setCurrentIndex(combo.findData(first.id()))
+        self.dock.cmbGeologyField.setCurrentText('DESCRIPTION')
+        combo.setCurrentIndex(combo.findData(second.id()))
+        self.assertIs(self.c._selected_environment_layer('geology'), second)
+        self.assertEqual(self.dock.cmbGeologyField.currentText(), '')
+        combo.setCurrentIndex(combo.findData(first.id()))
+        self.assertEqual(self.dock.cmbGeologyField.currentText(), 'DESCRIPTION')
+
+    def test_deleted_manual_environment_field_is_not_silently_replaced(self):
+        layer = self.add_environment_layer('Changed geology', [('LITHOLOGY', FieldType.String),
+            ('MY_DESCRIPTION', FieldType.String)], ['granite', 'limestone'])
+        self.dock.cmbGeologyLayer.setCurrentText(layer.name())
+        self.dock.cmbGeologyField.setCurrentText('MY_DESCRIPTION')
+        layer.dataProvider().deleteAttributes([layer.fields().indexOf('MY_DESCRIPTION')]); layer.updateFields()
+        self.c._refresh_layers()
+        self.assertEqual(self.dock.cmbGeologyField.currentText(), '')
+        self.assertIn('Campo salvato assente', self.dock.environmentFieldInfo['geology'].text())
+        self.assertFalse(self.c._require_environment_fields())
+
+    def test_new_alternative_invalidates_automatic_but_not_manual_field_selection(self):
+        layer = self.add_environment_layer('Evolving soil', [('PH_H2O', FieldType.Double)], [5.6])
+        self.dock.cmbSoilLayer.setCurrentText(layer.name())
+        self.assertEqual(self.dock.cmbSoilField.currentText(), 'PH_H2O')
+        self.c.current_suitability_result = {'top_candidates': [{'rank': 1, 'score': 80}]}
+        layer.dataProvider().addAttributes([QgsField('PH_CaCl2', FieldType.Double)]); layer.updateFields()
+        self.c._refresh_layers()
+        self.assertEqual(self.dock.cmbSoilField.currentText(), '')
+        self.assertIsNone(self.c.current_suitability_result)
+        self.dock.cmbSoilField.setCurrentText('PH_H2O')
+        self.c._refresh_layers()
+        self.assertEqual(self.dock.cmbSoilField.currentText(), 'PH_H2O')
+
+    def test_confirmed_geology_field_wins_over_derived_group_and_pending_generation_is_safe(self):
+        layer = self.add_environment_layer('Conflicting geology', [('GRUPPO_LITO', FieldType.String),
+            ('DESCRIPTION', FieldType.String)], ['siliceo', 'limestone'])
+        self.dock.cmbGeologyLayer.setCurrentText(layer.name())
+        with patch.object(self.c.geology_group_service, 'ensure_group_field') as generation:
+            self.c.create_group_lito()
+        generation.assert_not_called()
+        self.dock.cmbGeologyField.setCurrentText('DESCRIPTION')
+        self.assertEqual(self.c.environment_overlay_service._resolve_geology_field(layer, 'DESCRIPTION'),
+                         'DESCRIPTION')
 
     def candidate_fixture(self, group, profile=None, **layers):
         service = self.c.habitat_suitability_service
@@ -1756,6 +3199,114 @@ class InterfaceRegression(unittest.TestCase):
             self.dock.btnAutomaticPoint.click()
         return result
 
+    def test_automatic_ranking_recovers_label_pipeline_after_environment_invalidation(self):
+        provider = self.records.dataProvider()
+        provider.addAttributes([QgsField('Substrato', FieldType.String)])
+        self.records.updateFields()
+        provider.changeAttributeValues({self.feature.id(): {self.records.fields().indexOf('Substrato'): 'roccia'}})
+        self.feature = self.records.getFeature(self.feature.id())
+        self.c.mapping.substrate = 'Substrato'
+        self.prepare_online_area_fixture()
+        geology = self.add_environment_layer('Geologia locale', [('LITHOLOGY', FieldType.String)], ['granito'])
+        self.dock.cmbGeologyLayer.setCurrentText(geology.name())
+        self.dock.cmbGeologyField.setCurrentText('LITHOLOGY')
+
+        # A conflicting ITALIC preference reproduces the tree pipeline seen
+        # when rebuilding from the taxon alone after the layer fields change.
+        with patch.dict(PROFILE, substrata=['dead wood'], ecology_traits='lignicolous on dead wood'):
+            with patch.object(self.c.italic_service, 'fetch_profile', side_effect=lambda *a: copy.deepcopy(PROFILE)):
+                self.dock.cmbDemMode.setCurrentIndex(self.dock.cmbDemMode.findData('local'))
+                self.dock.cmbFitoclimateMode.setCurrentIndex(self.dock.cmbFitoclimateMode.findData('off'))
+                self.assertTrue(self.c._analyze_manual_boundary(self.feature, metric_buffer(80), 80))
+                manual = self.c.find_habitat_suitability_point()['best_env']
+
+            self.dock.cmbDemMode.setCurrentIndex(self.dock.cmbDemMode.findData('automatic'))
+            self.dock.cmbFitoclimateMode.setCurrentIndex(self.dock.cmbFitoclimateMode.findData('automatic'))
+            ensure_fitoclimate = self.c._ensure_fitoclimate
+
+            def ensure_then_invalidate(area):
+                ready = ensure_fitoclimate(area)
+                self.assertEqual(self.c.current_environment_result['italic_profile']['substrate_group'], 'rock')
+                self.c._environment_inputs_changed()
+                self.assertIsNone(self.c.current_environment_result)
+                return ready
+
+            with patch.object(self.c, '_ensure_fitoclimate', side_effect=ensure_then_invalidate):
+                self._run_automatic_flow()
+
+        self.assertFalse(self.errors, self.errors)
+        automatic = self.c.current_suitability_result['selected_candidate']['env']
+        expected = {'substrate_group': 'rock', 'substrate_source': 'specimen_label_substrate',
+                    'substrate_locked': True, 'primary_pipeline': 'rock', 'rock_type': 'siliceo'}
+        for candidate in (manual, automatic):
+            self.assertEqual({key: candidate[key] for key in expected}, expected)
+            self.assertEqual(candidate['layer_decision']['primary_layer'], 'geology')
+            self.assertFalse(candidate['layer_decision']['use_trees'])
+        self.assertIsNotNone(automatic['altitude'])
+        self.assertEqual(automatic['fitoclimate_label'], 'Temperato · criorotemperato')
+        self.assertNotEqual(self.records.getFeature(self.feature.id())['longitude'], NULL)
+
+    def test_italic_supplies_substrate_only_for_an_empty_label(self):
+        provider = self.records.dataProvider()
+        provider.addAttributes([QgsField('Substrato', FieldType.String), QgsField('Note', FieldType.String)])
+        self.records.updateFields()
+        field = self.records.fields().indexOf('Substrato')
+        notes_field = self.records.fields().indexOf('Note')
+        self.c.mapping.substrate = 'Substrato'
+        self.c.mapping.notes = 'Note'
+
+        from geolichen.gui.confirm_point_dialog import ConfirmPointDialog
+        from geolichen.services.explainability_service import ExplainabilityService
+        report_service = ExplainabilityService()
+        cases = (
+            (None, None, ['lignicolo'], 'lignicolous', 'trees', 'ITALIC', False, None),
+            ('n.d.', None, ['lignicolo'], 'lignicolous', 'trees', 'ITALIC', False, None),
+            (None, None, ['lignicolo', 'saxicolo'], 'unknown', 'unknown', 'unknown', False, None),
+            ('Supporto non identificato', None, ['lignicolo'], 'unknown', 'unknown', 'specimen_label_substrate', True,
+             'Supporto non identificato'),
+            ('epif.', None, ['lignicolo'], 'epiphyte', 'trees', 'specimen_label_substrate', True, 'epif.'),
+            ('terr.', None, ['lignicolo'], 'soil', 'soil', 'specimen_label_substrate', True, 'terr.'),
+            ('Suolo', None, ['lignicolo'], 'soil', 'soil', 'specimen_label_substrate', True, 'Suolo'),
+            ('cemento', None, ['lignicolo'], 'other', 'generic', 'specimen_label_substrate', True, 'cemento'),
+            ('—', 'Raccolto su granito', ['lignicolo'], 'rock', 'geology', 'ecological_notes', True, 'Raccolto su granito'),
+        )
+        with patch.dict(PROFILE, substrate='lignicolo', ecology_traits='dead wood'):
+            for value, notes, substrata, group, layer, source, locked, observation in cases:
+                with self.subTest(value=value, notes=notes, substrata=substrata), patch.dict(PROFILE, substrata=substrata):
+                    self.assertTrue(provider.changeAttributeValues({self.feature.id(): {field: value, notes_field: notes}}))
+                    self.feature = self.records.getFeature(self.feature.id())
+                    with patch.object(self.c.italic_service, 'fetch_profile', side_effect=lambda *a: copy.deepcopy(PROFILE)):
+                        self.assertTrue(self.c._analyze_manual_boundary(self.feature, metric_buffer(80), 80))
+                        manual = self.c.find_habitat_suitability_point()['best_env']
+                    self._run_automatic_flow()
+                    automatic = self.c.current_suitability_result['selected_candidate']['env']
+
+                    for env in (manual, automatic):
+                        self.assertEqual(env['substrate_group'], group)
+                        self.assertEqual(env['substrate_source'], source)
+                        self.assertEqual(env['substrate_locked'], locked)
+                        self.assertEqual(env['layer_decision']['primary_layer'], layer)
+                        self.assertEqual(env['constraints']['substrate_group'], group)
+                        self.assertEqual(env['record_substrate'], observation)
+                        report = report_service.build_report({'rank': 1, 'env': env}, [])
+                        substrate = report['substrate_resolution']
+                        self.assertEqual(substrate['observed_value'], observation or 'Non disponibile')
+                        self.assertEqual(substrate['italic_role'], 'fallback' if source == 'ITALIC' else 'supporto ecologico')
+                        if value == 'Suolo':
+                            row = next(row for row in report['environment_rows'] if row['key'] == 'substrate')
+                            self.assertIsNone(row['score'])
+                            self.assertEqual(row['effective_weight'], 0.0)
+                            html = ConfirmPointDialog._explainability_html(report)
+                            self.assertIn('Substrato del cartellino:</b> Suolo', html)
+                            self.assertIn('Substrato del candidato (GIS)', html)
+                            self.assertIn('Substrato del punto non rilevato nei layer ambientali', html)
+                        if group == 'other':
+                            self.assertEqual(env['primary_pipeline'], 'generic')
+                            self.assertIsNone(env['environmental_lithology_score'])
+                        if notes:
+                            self.assertEqual(env['constraints']['rock_type'], 'siliceo')
+        self.assertFalse(self.errors, self.errors)
+
     def test_automatic_button_resolves_locality_and_saves_rank_one_with_dem(self):
         dem = self.add_dem('Automatic DEM', 1350)
         self.dock.populate_dem_layer_list([dem.name()])
@@ -1949,6 +3500,8 @@ def main():
         QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, temporary)
         APP = QgsApplication([], True, temporary)
         APP.initQgis()
+        QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+        QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, temporary)
         spec = importlib.util.spec_from_file_location('geolichen', ROOT / '__init__.py', submodule_search_locations=[str(ROOT)])
         package = importlib.util.module_from_spec(spec)
         sys.modules['geolichen'] = package

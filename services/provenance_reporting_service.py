@@ -67,6 +67,54 @@ class ProvenanceReportingService:
             "evidence": evidence,
         }
 
+    def _geology_and_ph_sources(self, env):
+        statuses = env.get("environmental_evidence_status") or {}
+        reasons = env.get("environmental_reasons") or {}
+        ph_method = (env.get("environmental_sources") or {}).get("ph")
+        ph_used = statuses.get("ph", "valutato" if self._present(env.get("environmental_ph_score")) else "") == "valutato"
+        lithology_used = statuses.get(
+            "lithology", "valutato" if self._present(env.get("environmental_lithology_score")) else ""
+        ) == "valutato"
+        proxy_used = ph_used and ph_method == "lithology_ph_proxy"
+
+        rock_class = self._as_text(env.get("rock_type"))
+        raw_rock = self._as_text(env.get("rock_raw"))
+        rock_value = " · ".join(dict.fromkeys(value for value in (rock_class, raw_rock) if value))
+        rock_source = env.get("geology_source") or env.get("lithology_source") or env.get("rock_source")
+        rock_source = rock_source or ("Layer di origine non registrato" if rock_value else "")
+        rock_field = env.get("geology_field")
+        rock_evidence = " · ".join(filter(None, (
+            f"Campo {rock_field}" if rock_field else "", env.get("geology_attribution"), reasons.get("lithology"),
+        )))
+        if lithology_used:
+            rock_status = self.STATUS_USED
+        elif proxy_used:
+            rock_status = "Utilizzata come proxy pH"
+        else:
+            rock_status = "Rilevata, senza contributo diretto" if rock_value else self.STATUS_UNAVAILABLE
+        rock = self._source_row("Litologia", rock_source, rock_value, rock_status, rock_evidence)
+
+        soil_value = self._first_present(env.get("soil_ph_num"), env.get("soil_ph"), env.get("ph_class"))
+        soil_field = env.get("soil_ph_field")
+        soil_source = env.get("soil_source")
+        ph_reason = reasons.get("ph")
+        if proxy_used:
+            ph = self._source_row(
+                "Suolo / pH", f"Stima da litologia · {rock_source}" if rock_source else "Stima da litologia",
+                env.get("litho_soil_ph"), self.STATUS_USED,
+                " · ".join(filter(None, (f"Campo {rock_field}" if rock_field else "",
+                                         "Indizio indiretto di reazione del suolo"))),
+            )
+        else:
+            soil_evidence = " · ".join(filter(None, (f"Campo {soil_field}" if soil_field else "", ph_reason)))
+            ph = self._source_row(
+                "Suolo / pH", soil_source,
+                self._as_text(soil_value) if self._present(soil_value) else "",
+                self.STATUS_USED if ph_used else self.STATUS_NOT_USED,
+                soil_evidence,
+            )
+        return rock, ph
+
     @staticmethod
     def _step(stage, status, detail="", count=None, input_count=None, output_count=None, duration_ms=None):
         return {
@@ -208,6 +256,9 @@ class ProvenanceReportingService:
         substrate_source = self._first_present(
             env.get("substrate_source"), constraints.get("substrate_source")
         )
+        from_italic = str(substrate_source or "").lower().startswith("italic")
+        if from_italic:
+            substrate_raw = None
         substrate_locked = bool(self._first_present(
             env.get("substrate_locked"), constraints.get("substrate_locked")
         ))
@@ -243,7 +294,7 @@ class ProvenanceReportingService:
         italic_version = env.get("italic_version") or env.get("italic_snapshot")
         italic_evidence = env.get("taxon") or env.get("scientific_name") or env.get("environmental_group")
         italic_available = self._present(italic_source) or self._present(italic_evidence)
-        italic_role = "supporto ecologico/fallback; non sovrascrive un substrato locked" if substrate_locked else "supporto ecologico e possibile fallback"
+        italic_role = "fallback per il substrato" if from_italic else "supporto ecologico"
         sources.append(self._source_row(
             "Profilo ecologico ITALIC del taxon",
             italic_source or ("ITALIC / snapshot GeoLichen" if italic_available else ""),
@@ -270,25 +321,7 @@ class ProvenanceReportingService:
             substrate_reason or "Decisione non ricostruibile dai valori persistiti",
         ))
 
-        rock_value = env.get("rock_type") or env.get("rock_raw")
-        rock_source = env.get("geology_source") or env.get("lithology_source") or env.get("rock_source")
-        sources.append(self._source_row(
-            "Litologia",
-            rock_source,
-            rock_value,
-            self.STATUS_USED if self._present(rock_value) else self.STATUS_NOT_USED,
-            "rock_type/rock_raw" if self._present(rock_value) else "",
-        ))
-
-        soil_value = env.get("soil_ph") or env.get("ph_class") or env.get("soil_type")
-        soil_source = env.get("soil_source")
-        sources.append(self._source_row(
-            "Suolo / pH",
-            soil_source,
-            soil_value,
-            self.STATUS_USED if self._present(soil_value) else self.STATUS_NOT_USED,
-            "soil_ph/ph_class/soil_type" if self._present(soil_value) else "",
-        ))
+        sources.extend(self._geology_and_ph_sources(env))
 
         habitat_value = env.get("habitat") or env.get("habitat_class")
         habitat_source = env.get("habitat_source")
@@ -459,7 +492,10 @@ class ProvenanceReportingService:
             "Superfici d’acqua escluse" if water_evidence else "Nessun flag di esecuzione disponibile nel risultato"
         ))
 
-        environmental_evidence = any(self._present(v) for v in (rock_value, soil_value, habitat_value, forest_value))
+        environmental_evidence = any(self._present(v) for v in (
+            env.get("rock_type"), env.get("rock_raw"), env.get("soil_ph_num"),
+            env.get("soil_ph"), env.get("environmental_ph_score"), habitat_value, forest_value,
+        ))
         decision_log.append(self._step(
             "Vincoli ambientali",
             "Completato" if environmental_evidence else "Parziale",

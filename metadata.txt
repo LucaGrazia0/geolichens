@@ -1,7 +1,7 @@
 [general]
 name=GeoLichen
 description=Ecologically assisted georeferencing of historical lichen records in Italy.
-version=15.6.34
+version=15.6.71
 qgisMinimumVersion=3.40
 qgisMaximumVersion=4.2
 author=Luca Grazia
@@ -9,18 +9,52 @@ email=lucagrazia15@gmail.com
 about=Ranks candidate locations for historical lichen records using locality descriptions, ITALIC ecological profiles and user-supplied environmental layers. Provides candidate inspection, manual refinement, uncertainty estimates and provenance reports.
     Requires QGIS 3.40 through 4.2 with Python, NumPy and GDAL (normally included in QGIS desktop installations). No additional pip packages or QGIS plugins are required.
     Internet access is required for ITALIC and OpenStreetMap/Overpass queries. Locality search uses a configurable Photon service based on OpenStreetMap, with cached and rate-limited requests; no MapTiler key is required. The public Photon demo is for moderate interactive use, without availability guarantees. Configure your own Photon endpoint for intensive use.
-    Intended for Italian locality descriptions and Italian lichens, with a default search area of Lombardy. Interface language: Italian. Datasets, optional local dictionaries, taxon indexes, environmental layers and DEMs are not bundled. Local dictionary enhancements are unavailable unless supplied separately.
-    Results are model estimates requiring expert review. Automated tests passed on Linux/QGIS 3.40.15 and 4.2.3 and macOS/QGIS 3.44.9. Windows and full interactive QGIS 4 acceptance remain pending. No scientific accuracy or external service availability guarantee is implied.
+    OSM trails use the selected regional Dresel Overpass extract (Europe by default), without a key. Other regions must be selected explicitly. OSM data remain ODbL with attribution; service is subject to fair use and availability.
+    Intended for Italian locality descriptions and Italian lichens, with a default search area of Lombardy. Interface language: Italian. Includes the public CC BY 4.0 MASE/CNR phytoclimatic map. Optional ISPRA lithology download creates a reusable national GeoPackage on disk. Optional TINITALY 1.1 acquisition uses INGV without an API key. The environmental field-name dictionary is included; additional ecological/locality dictionary data must be supplied separately.
+    Results are model estimates requiring expert review. The preceding 15.6.34 passed Linux/QGIS 3.40.15 and 4.2.3 checks. Current release checks use macOS/QGIS 3.44.9; updated Linux CI is pending. Windows and full interactive QGIS 4 acceptance remain pending. No scientific accuracy or external service availability guarantee is implied.
 homepage=https://github.com/LucaGrazia0/geolichens#readme
 repository=https://github.com/LucaGrazia0/geolichens
 tracker=https://github.com/LucaGrazia0/geolichens/issues
-license=GPL-2.0-or-later
+license=MIT
 category=Vector
 tags=lichens,georeferencing,biodiversity,ecology,uncertainty,italy
 experimental=True
 deprecated=False
 hasProcessingProvider=False
-changelog=15.6.34: Add offline Bandit/detect-secrets checks, restrict the optional ITALIC index builder to the official HTTPS API including redirects, and align current documentation and compatibility metadata.
+changelog=15.6.71 - Punto più probabile in sequenza con anteprima e ricerca dei toponimi d’erbario.
+    15.6.70 - Prepara la tabella con le colonne del modello di erbario.
+    15.6.69 - Estrae le informazioni dei cartellini dal testo presente in tutte le colonne.
+    15.6.68 - Controlla gli abbinamenti prima dell’anteprima e permette di ripristinare quelli suggeriti.
+    15.6.67 - Importazione multilingue dei cartellini strutturati, quote e coordinate originali separate dalle stime.
+    15.6.66 - Legno morto nel calcolo ecologico, preparazione dei cartellini e analisi in sequenza.
+    15.6.62 - Fitoclima e geolitologia MASE riutilizzabili offline, con archivio dei ritagli e apertura dei file locali.
+    15.6.61 - Il report distingue litologia e pH rilevati da quelli usati nello score e traccia layer e campi del candidato.
+    15.6.60 - Carta geolitologica nazionale per l’area di interesse, con associazione automatica del campo descrizione.
+    15.6.59 - Distanza dal bosco per substrati legnosi, anche tra le alternative di un profilo ITALIC misto.
+    15.6.58 - Tempi separati per DEM, layer ambientali, distanze e GSS della griglia iniziale.
+    15.6.57 - Tempi delle fasi ecologiche e riuso dell’indice dei sentieri nel raffinamento.
+    15.6.56 - Fasce vegetazionali dalla Carta fitoclimatica e apertura diretta del GeoPackage offline.
+    15.6.55 - Aree da layer poligonale, precedenza dei dati locali, report di download e sentieri per sottoaree.
+    15.6.54 - Archivio ambientale GeoPackage per usare fitoclima, geologia e suoli dal disco.
+    15.6.53 - Confronto indicativo fra termotipo del candidato e fasce altitudinali della specie in ITALIC.
+    15.6.52 - Mostra macroclima e termotipo coerenti per i candidati e distingue gli errori del database cartografico MASE.
+    15.6.51 - Ricerca della località integrata nell’analisi step by step e distinzione tra substrato del cartellino e del candidato nei report.
+    15.6.49 - Riavvio dell’analisi da un candidato aperto, interruttore download Dresel e copertura forestale distinta dal substrato nel report.
+    15.6.48 - Riconoscimento esteso del substrato nei cartellini storici, con tracciamento del testo e precedenza su ITALIC.
+    15.6.47 - Sorgenti e stato dei layer riuniti nel riquadro dell’area. Le associazioni locali restano disponibili.
+    15.6.46 - L’analisi ecologica prosegue quando i sentieri OSM dell’area sono indisponibili. Usa i layer di accessibilità locali selezionati, se presenti.
+    15.6.45 - Area di interesse comune obbligatoria per i layer online; dati temporanei e riuso senza download per buffer; diagnostica e annullamento Dresel.
+    15.6.44 - Box unico fasce vegetazionali/carta fitoclimatica e pulizia selettiva della cache con protezione dei dati manuali e in uso.
+    15.6.43 - Carta fitoclimatica MASE via WFS, campo d_macrocl1, acquisizione automatica/manuale e archivio persistente; contesto dei candidati senza conversioni altitudinali.
+    15.6.42: Prepare or validate TINItaly against newly accepted manual point buffers, moved/resized buffers and line corridors before ecological work. Preserve manual geometry on cancellation/failure; prevent automatic candidate calculation after failed DEM preparation.
+    15.6.41: License original GeoLichen source under MIT, copyright 2026 Luca Grazia; align SPDX, metadata and user documentation. Preserve third-party rights and runtime behavior.
+    15.6.40: Attribute GeoLichen code copyright to Luca Grazia under GPL-2.0-or-later. Hide plugin-managed TINItaly raster footprints on registration and project reload, preserving files, manual display control and DEM sampling.
+    15.6.39: Use explicitly selected regional Dresel Overpass, serialize requests, retain verified archives and OSM attribution. Hide only TINItaly raster visibility after successful point confirmation; keep files and sampling.
+    15.6.38: Hide Photon endpoint under advanced settings. Add numeric TINItaly WCS DEM downloads with automatic 10 percent larger dimensions, persistent coverage cache, cancellable transfers and manual map-area GeoTIFF export. Preserve local DEM priority and scoring formulas.
+    15.6.37: Suggest environmental fields by Italian/English names, aliases, types and bounded samples; require ambiguous choices to be confirmed and preserve project mappings by layer identity. Highlight rank 1 with a larger outlined gold star.
+    15.6.36: Show an inline download-time notice while OpenStreetMap trails are enabled; hide it when disabled and preserve existing session settings.
+    15.6.35: Share progressive Overpass busy/timeout backoff across areas, honor Retry-After, and reuse verified full-coverage local trail archives with original age and exact buffer clipping.
+    15.6.34: Add offline Bandit/detect-secrets checks, restrict the optional ITALIC index builder to the official HTTPS API including redirects, and align current documentation and compatibility metadata.
     15.6.33: Recover complete identical-query OSM archives after download failures, avoid immediate repeated failed requests, and separate trail-download and ecological-calculation timings.
     15.6.32: Fix Qt 6 candidate dialog text format; make indexed snapping regression accept documented equidistant neighbors. Activate public QGIS CI.
     15.6.31: Add automated release checks, scoped QGIS diagnostics and current OSM user documentation; preserve scoring and network security.
