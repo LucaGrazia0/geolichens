@@ -1,4 +1,5 @@
 """Prepared AOI coverage and project-lived temporary layer fixtures."""
+import gc
 import importlib.util
 from pathlib import Path
 import sys
@@ -6,6 +7,8 @@ import tempfile
 import unittest
 from urllib.parse import parse_qs, urlparse
 
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QCoreApplication, QEvent
 from qgis.core import (QgsApplication,QgsProject,QgsGeometry,QgsRectangle,QgsCoordinateReferenceSystem,QgsVectorLayer)
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -45,6 +48,11 @@ class OnlineAreaTests(unittest.TestCase):
         self.crs=QgsCoordinateReferenceSystem('EPSG:4326')
     def tearDown(self):
         self.project.clear()
+        # This fixture owns a standalone project, never the QGIS singleton.
+        # Release its QObject and connected Python callbacks before app shutdown.
+        sip.delete(self.project)
+        self.service = None
+        self.project = None
 
     def layer(self):
         return QgsVectorLayer('LineString?crs=EPSG:4326','Temporary trails','memory')
@@ -139,6 +147,13 @@ class OnlineAreaTests(unittest.TestCase):
             service._layer(root, self.area, 1, lambda: False)
 
 
-if __name__=='__main__':
-    app=QgsApplication([],False);app.initQgis()
-    unittest.main()
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='geolichen_online_area_') as profile:
+        app = QgsApplication([], False, profile)
+        app.initQgis()
+        result = unittest.main(exit=False).result
+        gc.collect()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.processEvents()
+        if not result.wasSuccessful():
+            raise SystemExit(1)

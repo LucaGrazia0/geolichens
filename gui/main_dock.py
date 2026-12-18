@@ -288,7 +288,7 @@ class MainDock(QDockWidget):
             self.ecologicalActionsLayout.addWidget(button, 1)
         ecological_layout.addLayout(self.ecologicalActionsLayout)
 
-        self.btnRunSpecimenBatch = QPushButton('Punto più probabile · Analisi in sequenza…')
+        self.btnRunSpecimenBatch = QPushButton('Analisi in sequenza…')
         self.btnRunSpecimenBatch.setToolTip('Calcola e salva il punto di rank 1, una riga alla volta.')
         self.btnRunSpecimenBatch.setMinimumHeight(32)
         ecological_layout.addWidget(self.btnRunSpecimenBatch)
@@ -476,7 +476,7 @@ class MainDock(QDockWidget):
         climate_policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
         climate_policy.setHeightForWidth(True)
         self.lblFitoclimateInfo.setSizePolicy(climate_policy)
-        self.fitoclimateBox = layer_box('Fasce vegetazionali / Carta fitoclimatica', [
+        self.fitoclimateBox = layer_box('Carta fitoclimatica', [
             ('Carta fitoclimatica locale', self.cmbFitoclimateLayer),
             ('', self.lblFitoclimateInfo),
         ])

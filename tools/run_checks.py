@@ -43,7 +43,7 @@ def run(report, expect_qgis=None, timeout=300):
         print(f'Running {suite}', flush=True)
         start = time.monotonic()
         try:
-            process = subprocess.run([sys.executable, '-B', str(ROOT / 'tests' / suite)],
+            process = subprocess.run([sys.executable, '-B', '-X', 'faulthandler', str(ROOT / 'tests' / suite)],
                                      cwd=ROOT, env=env, capture_output=True, text=True,
                                      encoding='utf-8', errors='replace', timeout=timeout)
             code, output = process.returncode, process.stdout + process.stderr

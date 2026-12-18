@@ -5,6 +5,7 @@ No live geocoder, ITALIC service or specimen dataset is used.
 """
 
 import copy
+import gc
 import importlib.util
 import math
 import hashlib
@@ -15,7 +16,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from qgis.PyQt.QtCore import QSettings, Qt, QTimer
+from qgis.PyQt.QtCore import QCoreApplication, QEvent, QSettings, Qt, QTimer
 from qgis.PyQt.QtWidgets import QDialog, QLabel
 from qgis.core import (
     NULL, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
@@ -88,7 +89,8 @@ class InterfaceRegression(unittest.TestCase):
     def tearDown(self):
         self.plugin.unload()
         self.iface.window.close()
-        APP.processEvents()
+        self.iface.window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         QgsProject.instance().removeAllMapLayers()
         APP.processEvents()
 
@@ -3867,6 +3869,12 @@ def main():
         from geolichen.core.qgis_compat import FieldType
         with patch.object(QgsApplication, 'qgisSettingsDirPath', return_value=temporary):
             result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(InterfaceRegression))
+        # Clear project-owned workspaces and collect Python/Qt objects while
+        # the QGIS runtime and the temporary profile are still available.
+        QgsProject.instance().clear()
+        gc.collect()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        APP.processEvents()
         if not result.wasSuccessful():
             raise SystemExit(1)
 
